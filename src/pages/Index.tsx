@@ -17,7 +17,7 @@ export default function IndexPage() {
       <div className="min-h-dvh flex items-center justify-center bg-[#0a0a0c] text-orange-500">
         <div className="flex flex-col items-center gap-3">
           <Loader2 className="h-8 w-8 animate-spin" aria-hidden="true" />
-          <span className="text-xs text-zinc-400 font-mono">Carregando MHMIXX CONNECT...</span>
+          <span className="text-xs text-zinc-400 font-mono">Carregando MHMIXX BOLETOS...</span>
         </div>
       </div>
     )

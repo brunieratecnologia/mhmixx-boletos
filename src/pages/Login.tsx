@@ -69,11 +69,9 @@ export default function LoginPage() {
             <Lock className="h-7 w-7" aria-hidden="true" />
           </div>
           <h1 className="text-2xl font-bold tracking-tight text-white flex items-center justify-center gap-2">
-            MHMIXX <span className="text-orange-500">CONNECT</span>
+            MHMIXX <span className="text-orange-500">BOLETOS</span>
           </h1>
-          <p className="text-sm text-zinc-400 mt-1">
-            Painel Administrativo de Integração Bancária Santander
-          </p>
+          <p className="text-sm text-zinc-400 mt-1">Gestão Financeira e Cobrança Automatizada</p>
           <div className="flex justify-center items-center gap-2 mt-2">
             <Badge
               variant="outline"

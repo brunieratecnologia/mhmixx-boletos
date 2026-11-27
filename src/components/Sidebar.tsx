@@ -40,10 +40,10 @@ export default function AppSidebar({ currentTab, onSelectTab }: NavigationProps)
             </div>
             <div>
               <div className="text-sm font-bold text-white tracking-wide">
-                MHMIXX <span className="text-orange-500">CONNECT</span>
+                MHMIXX <span className="text-orange-500">BOLETOS</span>
               </div>
               <div className="text-[10px] text-zinc-500 uppercase tracking-wider font-mono">
-                v0.0.1 • Sandbox
+                Gestão Financeira e Cobrança • Sandbox
               </div>
             </div>
           </div>
