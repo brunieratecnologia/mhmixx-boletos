@@ -129,3 +129,9 @@ npm run build
 ```
 
 Os arquivos otimizados serão gerados na pasta `dist/` e estarão prontos para deploy.
+
+## 🔐 Gateway mTLS (Cloudflare Worker)
+
+A integração com o Santander Sandbox usa um gateway mTLS em Cloudflare Worker, implantado pelo próprio usuário na máquina dele via Wrangler. O código está na pasta `worker/`.
+
+Veja o passo a passo completo para Windows em [worker/README.md](worker/README.md).

@@ -46,5 +46,13 @@ screenshot.png
 .env*
 !.env
 
+# Certificados e chaves do gateway mTLS (worker/) — nunca commitar
+*.pfx
+*.p12
+*.pem
+*.key
+key.pem
+cert.pem
+
 # Linux kernel core dumps (e.g. when oxfmt or pnpm crash)
 core.[0-9]*

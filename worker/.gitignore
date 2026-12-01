@@ -1,0 +1,14 @@
+# Certificados, chaves e credenciais NUNCA entram no repositório
+*.pfx
+*.p12
+*.pem
+*.key
+key.pem
+cert.pem
+chain.pem
+.env*
+.dev.vars
+
+# Pastas geradas pelo Wrangler / Node
+node_modules
+.wrangler

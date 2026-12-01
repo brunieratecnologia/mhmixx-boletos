@@ -1,0 +1,19 @@
+# Gateway mTLS do Santander Sandbox — MHMIXX BOLETOS
+# Este arquivo é usado pelo Wrangler na SUA máquina. Veja worker/README.md.
+
+name = "mhmixx-boletos-gateway"
+main = "src/worker.js"
+compatibility_date = "2025-10-01"
+
+# Binding de saída com certificado de cliente (mTLS).
+# Crie o certificado com:
+#   npx wrangler mtls-certificate upload --cert cert.pem --key key.pem --name santander-client
+# O comando mostra um ID. Cole esse ID abaixo em certificate_id (passo 5 do README).
+[[mtls_certificates]]
+binding = "MTLS_CERT"
+certificate_id = "COLE-AQUI-O-ID-DO-CERTIFICADO"
+
+# Secrets NÃO ficam aqui. Cadastre-os com `npx wrangler secret put`:
+#   SANTANDER_CLIENT_ID
+#   SANTANDER_CLIENT_SECRET
+#   SANTANDER_GATEWAY_TOKEN
