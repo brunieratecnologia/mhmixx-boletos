@@ -196,10 +196,22 @@ Resposta de **sucesso** (exemplo):
 { "ok": true, "http_status": 200, "expires_at": "2026-01-01T12:00:00.000Z", "expires_in_seconds": 3600 }
 ```
 
-Resposta de **erro** (exemplo):
+Resposta de **erro** (exemplo de erro HTTP do Santander):
 
 ```json
-{ "ok": false, "http_status": 401, "error": "O Santander recusou a autenticação (HTTP 401)." }
+{
+  "ok": false,
+  "error_stage": "http",
+  "http_status": 401,
+  "error": "O Santander recusou a autenticação (HTTP 401).",
+  "content_type": "application/json",
+  "oauth_error": "invalid_client",
+  "oauth_error_description": "Client authentication failed",
+  "upstream_message": "Client authentication failed",
+  "trace_header": "x-request-id",
+  "trace_id": "abc123",
+  "elapsed_ms": 412
+}
 ```
 
 ### 6.2 Testes de segurança (devem falhar de propósito)
@@ -245,6 +257,34 @@ git ls-files | Select-String -Pattern '\.(pfx|p12|pem|key)$'
 O segundo comando não deve mostrar nada. Se algum arquivo aparecer, **não faça commit**: remova-o do índice com `git rm --cached <arquivo>` e apague-o do disco.
 
 ---
+
+## Diagnóstico de erros (como ler a resposta de erro)
+
+Quando o gateway não consegue o token, a resposta de erro traz campos para descobrir a causa. Nenhum deles contém segredos, token, certificado ou chave; mensagens são truncadas (máximo de 200 caracteres) e o corpo bruto do Santander nunca é devolvido.
+
+| Campo | O que significa |
+|---|---|
+| `error_stage` | Onde falhou: `transport`, `http`, `redirect`, `response` ou `config`. |
+| `http_status` | Código HTTP que o Santander devolveu. `null` quando não houve resposta (`transport`) ou a falha é de configuração. |
+| `content_type` | `Content-Type` da resposta do Santander. Ajuda a ver se veio JSON, HTML (página de erro de proxy/WAF) etc. |
+| `oauth_error` | Código OAuth do corpo (ex.: `invalid_client`, `unauthorized_client`, `invalid_request`). |
+| `oauth_error_description` | Descrição OAuth do corpo, sanitizada. |
+| `upstream_message` | Mensagem curta do Santander (de `error_description`, `message`, `detail` ou do texto, sanitizada). |
+| `trace_header` / `trace_id` | Nome e valor do header de rastreamento (`x-trace-id`, `x-request-id`, `request-id`, `x-correlation-id`, `traceparent` ou `cf-ray`), se o Santander devolveu um. Guarde para citar ao suporte do Santander. |
+| `elapsed_ms` | Tempo, em milissegundos, entre o envio ao Santander e a resposta (ou a falha de transporte). |
+| `transport_message` | Só em `error_stage: "transport"`: mensagem da exceção de conexão, sanitizada. |
+| `location_host` | Só em `error_stage: "redirect"`: host (sem caminho) para onde o Santander tentou redirecionar. |
+
+### Como interpretar
+
+- **`error_stage: "transport"`** (sem `http_status`): a conexão mTLS falhou antes de qualquer resposta HTTP. Causas típicas: certificado não enviado ao Cloudflare, `certificate_id` errado no `wrangler.toml`, cadeia de certificados incompleta ou rede. Não é problema de Client ID/Secret.
+- **`error_stage: "http"`** (com `http_status`): o TLS funcionou e o Santander respondeu com erro. Olhe `oauth_error` e `upstream_message`:
+  - `invalid_client` / 401 / 403: Client ID/Secret incorretos ou certificado não associado ao cliente no portal.
+  - HTTP 500 sem `oauth_error`: erro interno do Santander; use `trace_id` e `elapsed_ms` para registrar o caso no suporte.
+  - `content_type` em HTML: a resposta veio de uma página intermediária, não da API.
+- **`error_stage: "redirect"`**: o Santander respondeu com 3xx. O gateway **não segue** o redirecionamento (isso impediria o envio seguro do certificado e das credenciais a outro destino). Verifique a URL de destino fixa no código e o `location_host`.
+- **`error_stage: "response"`**: o Santander respondeu com sucesso (2xx), mas o corpo não é JSON ou não traz `access_token` válido.
+- **`error_stage: "config"`**: algum secret (`SANTANDER_CLIENT_ID` ou `SANTANDER_CLIENT_SECRET`) não foi cadastrado (Passo 4).
 
 ## Solução de problemas
 
