@@ -946,7 +946,7 @@ export default function SantanderView() {
                 </form>
               </Form>
 
-              {/* Resultado JSON Sanitizado */}
+              {/* Resultado estruturado da consulta */}
               {billResult && (
                 <div className="mt-6 pt-4 border-t border-zinc-800 space-y-3">
                   <div className="flex items-center justify-between">
@@ -959,10 +959,17 @@ export default function SantanderView() {
                             : 'border-amber-600 text-amber-400 bg-amber-950/20'
                         }`}
                       >
-                        HTTP {billResult.http_status || (billResult.success ? '200' : 'Erro')}
+                        {billResult.success
+                          ? 'HTTP 200 — consulta concluída'
+                          : billResult.error_code || 'Erro na consulta'}
                       </Badge>
+                      {billResult.success && billResult.overdue && (
+                        <Badge className="bg-red-950/40 border border-red-500/40 text-red-300 font-mono text-[10px]">
+                          Ativo e vencido
+                        </Badge>
+                      )}
                       <span className="text-xs font-medium text-white">
-                        Resultado JSON da Consulta Santander (Sanitizado)
+                        Dados do Boleto (Santander Sandbox, via gateway mTLS)
                       </span>
                     </div>
 
@@ -987,17 +994,67 @@ export default function SantanderView() {
                     </Button>
                   </div>
 
-                  {billResult.message && (
-                    <p className="text-xs text-zinc-300 bg-zinc-900/60 p-2.5 rounded border border-zinc-800">
-                      {billResult.message}
-                    </p>
-                  )}
-
-                  {billResult.resolution && (
+                  {billResult.success && billResult.bill ? (
+                    <dl className="grid grid-cols-1 sm:grid-cols-2 gap-x-6 gap-y-2 p-3 rounded-lg bg-[#0d0d12] border border-zinc-800 text-xs">
+                      <BillField label="Nome do pagador" value={billResult.bill.payer_name} />
+                      <BillField
+                        label="CPF/CNPJ do pagador"
+                        value={
+                          billResult.bill.payer_document
+                            ? `${billResult.bill.payer_document_kind || 'Documento'}: ${billResult.bill.payer_document}`
+                            : null
+                        }
+                      />
+                      <BillField label="Nosso Número" value={billResult.bill.bank_number} />
+                      <BillField label="Seu Número" value={billResult.bill.your_number} />
+                      <BillField label="Bill ID" value={billResult.bill.bill_id} />
+                      <BillField label="Data de emissão" value={billResult.bill.issue_date} />
+                      <BillField label="Vencimento" value={billResult.bill.due_date} />
+                      <BillField label="Valor nominal" value={billResult.bill.nominal_value} />
+                      <BillField
+                        label="Situação"
+                        value={
+                          billResult.bill.status
+                            ? billResult.bill.status_complement
+                              ? `${billResult.bill.status} — ${billResult.bill.status_complement}`
+                              : billResult.bill.status
+                            : null
+                        }
+                      />
+                      <BillField
+                        label="Data de pagamento"
+                        value={
+                          billResult.bill.paid_date ||
+                          (billResult.bill.paid_value
+                            ? `Valor pago: ${billResult.bill.paid_value}`
+                            : null)
+                        }
+                      />
+                      {billResult.bill.return_code && (
+                        <BillField
+                          label="Código de retorno"
+                          value={
+                            billResult.bill.return_message
+                              ? `${billResult.bill.return_code} — ${billResult.bill.return_message}`
+                              : billResult.bill.return_code
+                          }
+                        />
+                      )}
+                    </dl>
+                  ) : (
                     <div className="p-2.5 rounded bg-amber-950/20 border border-amber-800/40 text-amber-300 text-xs flex items-start gap-2">
                       <Info className="h-4 w-4 shrink-0 mt-0.5" aria-hidden="true" />
-                      <span>{billResult.resolution}</span>
+                      <span>
+                        {billResult.message ||
+                          'Não foi possível obter os dados do boleto para os parâmetros informados.'}
+                      </span>
                     </div>
+                  )}
+
+                  {!billResult.success && billResult.gateway?.trace_id && (
+                    <p className="text-[11px] text-zinc-500 font-mono">
+                      trace_id: {billResult.gateway.trace_id}
+                    </p>
                   )}
 
                   <div className="relative rounded-lg bg-[#08080b] border border-zinc-800 p-3 overflow-x-auto max-h-96">
@@ -1105,6 +1162,16 @@ export default function SantanderView() {
           </Card>
         </TabsContent>
       </Tabs>
+    </div>
+  )
+}
+
+/** Campo rótulo/valor do boleto; valor vazio vira “—”. */
+function BillField({ label, value }: { label: string; value: string | null | undefined }) {
+  return (
+    <div className="flex flex-col gap-0.5">
+      <dt className="text-[11px] uppercase tracking-wide text-zinc-500">{label}</dt>
+      <dd className="text-xs text-zinc-200 font-medium break-words">{value || '—'}</dd>
     </div>
   )
 }

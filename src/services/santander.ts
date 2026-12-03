@@ -66,20 +66,49 @@ export interface TestConnectionResponse {
   notes?: string
 }
 
+export interface SantanderBill {
+  environment: 'sandbox'
+  beneficiary_code: string
+  bank_number: string
+  client_number: string | null
+  bill_id: string | null
+  payer_name: string | null
+  payer_document: string | null
+  payer_document_kind: 'CPF' | 'CNPJ' | null
+  your_number: string | null
+  issue_date: string | null
+  due_date: string | null
+  nominal_value: string | null
+  status: string | null
+  status_complement: string | null
+  paid_value: string | null
+  paid_date: string | null
+  return_code: string | null
+  return_message: string | null
+}
+
 export interface BillConsultResponse {
   success: boolean
-  http_status: number
-  query: {
-    beneficiaryCode: string
-    bankNumber: string
+  query?: {
+    beneficiary_code: string
+    bank_number: string
     environment: string
   }
-  result?: unknown
-  duration_ms: number
+  bill?: SantanderBill
+  overdue?: boolean
+  duration_ms?: number
   error_code?: string
   message?: string
   technical_details?: string
-  resolution?: string
+  gateway?: {
+    error_stage?: string
+    http_status?: number | null
+    oauth_error?: string | null
+    oauth_error_description?: string | null
+    upstream_message?: string | null
+    trace_id?: string | null
+    elapsed_ms?: number | null
+  }
 }
 
 const BACKEND_BASE = (import.meta.env.VITE_POCKETBASE_URL || '').replace(/\/$/, '')

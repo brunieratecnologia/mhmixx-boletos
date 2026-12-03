@@ -1,12 +1,15 @@
 /**
  * MHMIXX BOLETOS — gateway mTLS para o Santander Sandbox (Cloudflare Worker).
  *
- * Função: obter o access token OAuth 2.0 (client_credentials) do Santander
- * Sandbox, passando pelo binding de certificado de cliente (mTLS) env.MTLS_CERT.
+ * Funções:
+ * 1. Obter o access token OAuth 2.0 (client_credentials) do Santander Sandbox,
+ *    passando pelo binding de certificado de cliente (mTLS) env.MTLS_CERT.
+ * 2. Consulta individual de boleto pelo Nosso Número (bankNumber), usando o
+ *    mesmo Access Token mantido internamente pelo Worker.
  *
  * Regras de segurança:
  * - Nenhum fetch global: a saída ao Santander sempre usa env.MTLS_CERT.fetch.
- * - Destinatário fixo no código (sem proxy genérico, sem URL por parâmetro).
+ * - Destinatários fixos no código (sem proxy genérico, sem URL por parâmetro).
  * - Credenciais só em Secrets do Wrangler (SANTANDER_CLIENT_ID, SANTANDER_CLIENT_SECRET).
  * - O token fica somente em memória e nunca é devolvido nem registrado.
  * - Nenhum console.log: não registrar segredos, tokens, corpos ou headers.
@@ -16,7 +19,10 @@
  */
 
 const SANTANDER_TOKEN_URL = 'https://trust-sandbox.api.santander.com.br/auth/oauth/v2/token'
-const ROUTE = '/auth/token'
+const SANTANDER_BILLS_URL =
+  'https://trust-sandbox.api.santander.com.br/collection_bill_management/v2/bills'
+const ROUTE_TOKEN = '/auth/token'
+const ROUTE_BILLS = '/bills'
 // Renova o token 60 segundos antes de expirar.
 const REFRESH_MARGIN_MS = 60_000
 // Limites de tamanho do diagnóstico devolvido ao chamador.
@@ -31,6 +37,9 @@ const TRACE_HEADERS = [
   'traceparent',
   'cf-ray',
 ]
+// Sandbox Santander: bankNumber com 8 dígitos (produção aceita até 13).
+const BANK_NUMBER_PATTERN = /^\d{1,8}$/
+const BENEFICIARY_CODE_PATTERN = /^\d{1,9}$/
 
 // Cache em memória (vive apenas enquanto a instância do Worker estiver ativa).
 let cachedToken = null // { value: string, expiresAtMs: number }
@@ -40,18 +49,30 @@ export default {
   async fetch(request, env) {
     const url = new URL(request.url)
 
-    if (url.pathname !== ROUTE) {
-      return json({ ok: false, error: 'Não encontrado.' }, 404)
-    }
-    if (request.method !== 'POST') {
-      return json({ ok: false, error: 'Método não permitido.' }, 405, { Allow: 'POST' })
-    }
-    if (!(await isAuthorized(request, env))) {
-      return json({ ok: false, error: 'Não autorizado.' }, 401, { 'WWW-Authenticate': 'Bearer' })
+    // --- Rota 1: POST /auth/token (homologada; preservada sem alterações) ---
+    if (url.pathname === ROUTE_TOKEN) {
+      if (request.method !== 'POST') {
+        return json({ ok: false, error: 'Método não permitido.' }, 405, { Allow: 'POST' })
+      }
+      if (!(await isAuthorized(request, env))) {
+        return json({ ok: false, error: 'Não autorizado.' }, 401, { 'WWW-Authenticate': 'Bearer' })
+      }
+      const result = await getTokenStatus(env)
+      return json(result.body, result.status)
     }
 
-    const result = await getTokenStatus(env)
-    return json(result.body, result.status)
+    // --- Rota 2: GET /bills?beneficiaryCode=&bankNumber= (nova, consulta individual) ---
+    if (url.pathname === ROUTE_BILLS) {
+      if (request.method !== 'GET') {
+        return json({ ok: false, error: 'Método não permitido.' }, 405, { Allow: 'GET' })
+      }
+      if (!(await isAuthorized(request, env))) {
+        return json({ ok: false, error: 'Não autorizado.' }, 401, { 'WWW-Authenticate': 'Bearer' })
+      }
+      return handleBillConsult(url, env)
+    }
+
+    return json({ ok: false, error: 'Não encontrado.' }, 404)
   },
 }
 
@@ -72,6 +93,133 @@ async function sha256(text) {
 async function safeEqual(a, b) {
   const [hashA, hashB] = await Promise.all([sha256(a), sha256(b)])
   return crypto.subtle.timingSafeEqual(hashA, hashB)
+}
+
+/** Consulta individual de boleto: GET /bills?beneficiaryCode=&bankNumber= */
+async function handleBillConsult(url, env) {
+  const beneficiaryCode = (url.searchParams.get('beneficiaryCode') || '').trim()
+  const bankNumber = (url.searchParams.get('bankNumber') || '').trim()
+
+  if (!beneficiaryCode || !BENEFICIARY_CODE_PATTERN.test(beneficiaryCode)) {
+    return json(
+      { ok: false, error: 'Parâmetro beneficiaryCode inválido: informe o convênio em dígitos.' },
+      400,
+    )
+  }
+  if (!bankNumber || !BANK_NUMBER_PATTERN.test(bankNumber)) {
+    return json(
+      {
+        ok: false,
+        error:
+          'Parâmetro bankNumber inválido: informe o Nosso Número em dígitos (até 8 no Sandbox).',
+      },
+      400,
+    )
+  }
+
+  // Garante o Access Token (mesmo fluxo interno da /auth/token), sem devolvê-lo.
+  const tokenOutcome = await getTokenStatus(env)
+  if (!tokenOutcome.body || tokenOutcome.body.ok !== true) {
+    // Falha de autenticação: devolve o diagnóstico sanitizado de /auth/token.
+    return json(
+      { ok: false, error_stage: 'token', ...(tokenOutcome.body || {}) },
+      tokenOutcome.status || 502,
+    )
+  }
+
+  const target =
+    SANTANDER_BILLS_URL +
+    '?beneficiaryCode=' +
+    encodeURIComponent(beneficiaryCode) +
+    '&bankNumber=' +
+    encodeURIComponent(bankNumber)
+
+  const startedAt = Date.now()
+  let upstream
+  try {
+    upstream = await env.MTLS_CERT.fetch(target, {
+      method: 'GET',
+      headers: {
+        Authorization: 'Bearer ' + cachedToken.value,
+        'X-Application-Key': env.SANTANDER_CLIENT_ID,
+        Accept: 'application/json',
+      },
+      redirect: 'manual',
+    })
+  } catch (err) {
+    return failure(502, {
+      error_stage: 'transport',
+      error: 'Falha de transporte TLS com o Santander (sem resposta HTTP).',
+      transport_message: sanitize(err && err.message, env),
+      elapsed_ms: Date.now() - startedAt,
+    })
+  }
+
+  const elapsedMs = Date.now() - startedAt
+  const httpStatus = upstream.status
+  const base = {
+    http_status: httpStatus,
+    elapsed_ms: elapsedMs,
+    content_type: sanitize(upstream.headers.get('content-type') || undefined, env),
+    ...extractTraceId(upstream.headers),
+  }
+
+  if (httpStatus >= 300 && httpStatus < 400) {
+    return failure(502, {
+      ...base,
+      error_stage: 'redirect',
+      error: `Redirecionamento HTTP ${httpStatus} bloqueado: o gateway não segue redirecionamentos do Santander.`,
+      location_host: locationHost(upstream.headers.get('location')),
+    })
+  }
+
+  if (httpStatus === 404) {
+    // Boleto não encontrado no convênio.
+    return json(
+      {
+        ok: false,
+        error_stage: 'http',
+        http_status: 404,
+        error: 'Boleto não encontrado para o convênio e Nosso Número informados.',
+        ...base,
+      },
+      404,
+    )
+  }
+
+  if (!upstream.ok) {
+    const details = await readErrorDetails(upstream, env)
+    return failure(502, {
+      ...base,
+      error_stage: 'http',
+      error: `O Santander recusou a consulta (HTTP ${httpStatus}).`,
+      ...details,
+    })
+  }
+
+  let data
+  try {
+    data = await upstream.json()
+  } catch {
+    return failure(502, {
+      ...base,
+      error_stage: 'response',
+      error: 'Resposta da consulta do Santander não é JSON válido.',
+    })
+  }
+
+  // Devolve a resposta do Santander sem filtros que possam ocultar dados:
+  // o backend Skip é quem sanitiza antes de entregar ao frontend.
+  return json(
+    {
+      ok: true,
+      error_stage: null,
+      http_status: httpStatus,
+      elapsed_ms: elapsedMs,
+      bill: data,
+    },
+    200,
+  )
 }
 
 /** Retorna apenas status e validade do token — nunca o próprio token. */
@@ -255,6 +403,7 @@ async function readErrorDetails(upstream, env) {
           parsed.message,
           parsed.detail,
           parsed.errors?.[0]?.message,
+          parsed._message,
         ),
         env,
       ),

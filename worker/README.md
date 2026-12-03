@@ -300,3 +300,71 @@ Quando o gateway não consegue o token, a resposta de erro traz campos para desc
 | OpenSSL: "unsupported" / "RC2" | Use `-legacy` no comando do Passo 2. |
 
 Para ver se algo mudou no deploy, rode `npx wrangler deploy` de novo. Não há logs persistidos por padrão neste Worker — isso é intencional, para não registrar dados sensíveis.
+
+---
+
+## ETAPA 03.1 — Nova rota: consulta individual de boleto (Nosso Número)
+
+A partir da versão 0.0.9 do painel, o Worker também expõe a consulta detalhada de um boleto pelo Nosso Número:
+
+- **Rota do Worker:** `GET /bills?beneficiaryCode={convenio}&bankNumber={nossoNumero}`
+- **Endpoint Santander (fixo):** `GET https://trust-sandbox.api.santander.com.br/collection_bill_management/v2/bills?beneficiaryCode={convenio}&bankNumber={nossoNumero}`
+- **Autenticação de entrada:** o mesmo Bearer compartilhado (`SANTANDER_GATEWAY_TOKEN`) da rota `POST /auth/token`.
+- **Access Token:** obtido e mantido internamente pelo Worker (mesmo fluxo já homologado em `/auth/token`).
+- **mTLS:** mesmo binding `MTLS_CERT` homologado (nenhum certificado ou secret novo é necessário).
+- **Produção bloqueada:** o destino é fixo no código e aponta só para o Sandbox. Não há parâmetro de ambiente para trocar o destino.
+
+### Publicação manual (a partir da pasta do repositório, na sua máquina)
+
+```powershell
+git pull
+cd worker
+npx wrangler deploy
+```
+
+### Validação da nova rota (PowerShell)
+
+```powershell
+$base = "https://mhmixx-boletos-gateway.<seu-subdominio>.workers.dev"
+$gw   = Read-Host "Cole o SANTANDER_GATEWAY_TOKEN"
+
+# Consulta individual — informe convênio e Nosso Número de um boleto de teste real do Sandbox
+curl.exe -i "$base/bills?beneficiaryCode=SEU_CONVENIO&bankNumber=SEU_NOSSO_NUMERO" -H "Authorization: Bearer $gw"
+
+# Sem token -> deve responder 401
+curl.exe -i "$base/bills?beneficiaryCode=X&bankNumber=Y"
+
+# /auth/token continua igual -> deve responder 200 com ok:true
+Invoke-RestMethod -Method Post -Uri "$base/auth/token" -Headers @{ Authorization = "Bearer $gw" }
+```
+
+Resposta de **sucesso** (resumo dos campos devolvidos pelo Santander, sanitizados):
+
+```json
+{
+  "ok": true,
+  "bill": {
+    "bill_id": "...",
+    "bank_number": "...",
+    "your_number": "...",
+    "status": "...",
+    "due_date": "...",
+    "nominal_value": "...",
+    "payer": { "name": "...", "document": { "type": "CPF|CNPJ", "number": "..." } },
+    "paid": { "date": "...", "value": "..." }
+  }
+}
+```
+
+### Rollback (voltar para a versão homologada 0.0.8 do Worker)
+
+```powershell
+git log --oneline -- worker/src/worker.js   # localize o commit da versão homologada 0.0.8
+git checkout <hash-do-commit-0.0.8> -- worker/src/worker.js
+cd worker
+npx wrangler deploy
+cd ..
+git checkout -- worker/src/worker.js
+```
+
+Isso reimplanta exatamente o código homologado da 0.0.8 (rota única `POST /auth/token`), sem alterar secrets, certificado ou `wrangler.toml`.
