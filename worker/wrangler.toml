@@ -7,11 +7,11 @@ compatibility_date = "2025-10-01"
 
 # Binding de saída com certificado de cliente (mTLS).
 # Crie o certificado com:
-#   npx wrangler mtls-certificate upload --cert cert.pem --key key.pem --name santander-client
-# O comando mostra um ID. Cole esse ID abaixo em certificate_id (passo 5 do README).
+#   npx wrangler mtls-certificate upload --cert cert.pem --key key.pem --name santander-client-v2
+# Certificado em uso: santander-client-v2 (certificate_id abaixo).
 [[mtls_certificates]]
 binding = "MTLS_CERT"
-certificate_id = "COLE-AQUI-O-ID-DO-CERTIFICADO"
+certificate_id = "7b62aa0c-56fc-46f3-bbb4-8fc9e61f6e2c"
 
 # Secrets NÃO ficam aqui. Cadastre-os com `npx wrangler secret put`:
 #   SANTANDER_CLIENT_ID

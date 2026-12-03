@@ -107,18 +107,20 @@ Não abra os arquivos no Bloco de Notas para "olhar" o conteúdo: eles contêm d
 Ainda na pasta `C:\Certificados-Santander`:
 
 ```powershell
-npx wrangler mtls-certificate upload --cert cert.pem --key key.pem --name santander-client
+npx wrangler mtls-certificate upload --cert cert.pem --key key.pem --name santander-client-v2
 ```
 
 A saída mostra um **ID do certificado** (uma sequência de letras e números). **Copie esse ID.**
 
-Depois, abra `worker\wrangler.toml` deste repositório e substitua `COLE-AQUI-O-ID-DO-CERTIFICADO` pelo ID copiado:
+O certificado em uso neste projeto é o **`santander-client-v2`**, com o `certificate_id` `7b62aa0c-56fc-46f3-bbb4-8fc9e61f6e2c`, já registrado em `worker\wrangler.toml`:
 
 ```toml
 [[mtls_certificates]]
 binding = "MTLS_CERT"
-certificate_id = "SEU-ID-AQUI"
+certificate_id = "7b62aa0c-56fc-46f3-bbb4-8fc9e61f6e2c"
 ```
+
+Se você gerar um novo certificado, substitua o `certificate_id` pelo ID retornado no upload.
 
 > O ID do certificado não é segredo, mas não é necessário publicá-lo; ele fica no `wrangler.toml` apenas para o deploy.
 
