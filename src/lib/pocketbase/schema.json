@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-03T16:14:48.964Z",
+  "generatedAt": "2026-12-03T16:21:18.177Z",
   "collections": [
     {
       "name": "users",
@@ -130,6 +130,12 @@
           "required": false,
           "system": false,
           "autodateTriggers": ["onCreate", "onUpdate"]
+        },
+        {
+          "name": "gateway_url",
+          "type": "text",
+          "required": false,
+          "system": false
         }
       ],
       "indexes": ["CREATE INDEX idx_santander_configs_env ON santander_configs (environment)"]

@@ -33,6 +33,9 @@ routerAdd('GET', '/backend/v1/santander/status', (e) => {
     certificate_present: hasCertPem || hasPfx,
     private_key_present: hasKeyPem || hasPfx,
     type: certType,
+    gateway_token_present: !!(
+      $os.getenv('SANTANDER_GATEWAY_TOKEN') || $secrets.has('SANTANDER_GATEWAY_TOKEN')
+    ),
   }
 
   const mtlsCapability = {
@@ -41,8 +44,29 @@ routerAdd('GET', '/backend/v1/santander/status', (e) => {
       '$http no PocketBase JS runtime suporta requests HTTP/HTTPS padrão com validação TLS. Suporte a handshake mTLS direto com certificado de cliente exige opções tlsConfig no transporte Go ou intermediário proxy seguro.',
   }
 
+  let lastGatewayTest = null
+  try {
+    const gwLogs = e.app.findRecordsByFilter(
+      'integration_logs',
+      "service = 'santander' && operation = 'gateway_test'",
+      '-created',
+      1,
+      0,
+    )
+    if (gwLogs.length > 0) {
+      const last = gwLogs[0]
+      lastGatewayTest = {
+        status: last.getString('status'),
+        http_status: last.getInt('http_status') || null,
+        tested_at: new Date(last.getString('created').replace(' ', 'T')).toISOString(),
+        summary: last.getString('summary'),
+      }
+    }
+  } catch (_) {}
+
   return e.json(200, {
     environment: 'sandbox',
+    gateway_last_test: lastGatewayTest,
     production_blocked: true,
     production_block_reason:
       'Ambiente de Produção Santander bloqueado na versão 0.0.1 por conformidade e segurança.',
@@ -52,6 +76,7 @@ routerAdd('GET', '/backend/v1/santander/status', (e) => {
           name: config.getString('name'),
           client_id: config.getString('client_id'),
           beneficiary_code: config.getString('beneficiary_code'),
+          gateway_url: config.getString('gateway_url') || '',
           is_active: config.getBool('is_active'),
           last_connection_status: config.getString('last_connection_status') || 'never_tested',
           last_connection_at: config.getString('last_connection_at') || null,
@@ -81,6 +106,11 @@ routerAdd('POST', '/backend/v1/santander/save-config', (e) => {
   const clientId = (data.client_id || '').trim()
   const beneficiaryCode = (data.beneficiary_code || '').trim()
   const name = (data.name || 'Santander Sandbox').trim()
+  const gatewayUrl =
+    data.gateway_url === undefined ? undefined : String(data.gateway_url || '').trim()
+  if (gatewayUrl && !/^https:\/\/\S+$/.test(gatewayUrl)) {
+    throw new BadRequestError('A URL do gateway deve começar com https://')
+  }
 
   let config = null
   try {
@@ -95,6 +125,7 @@ routerAdd('POST', '/backend/v1/santander/save-config', (e) => {
   config.set('client_id', clientId)
   config.set('beneficiary_code', beneficiaryCode)
   config.set('is_active', true)
+  if (gatewayUrl !== undefined) config.set('gateway_url', gatewayUrl)
   e.app.save(config)
 
   try {

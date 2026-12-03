@@ -43,6 +43,8 @@ import {
   getSantanderStatus,
   saveSantanderConfig,
   testSantanderConnection,
+  testSantanderGateway,
+  GatewayTestResponse,
   requestSantanderToken,
   consultSantanderBill,
   SantanderStatusResponse,
@@ -56,7 +58,19 @@ const configSchema = z.object({
   client_id: z.string().min(1, 'Informe o Client ID da aplicação Santander'),
   beneficiary_code: z.string().min(1, 'Informe o código do convênio (beneficiaryCode)'),
   name: z.string().min(1, 'Informe um nome de identificação'),
+  gateway_url: z
+    .string()
+    .refine(
+      (v) => v === '' || /^https:\/\/\S+$/.test(v),
+      'A URL do gateway deve começar com https://',
+    ),
 })
+
+function formatDateTime(value: string | null | undefined): string {
+  if (!value) return '—'
+  const d = new Date(value)
+  return Number.isNaN(d.getTime()) ? value : d.toLocaleString('pt-BR')
+}
 
 type ConfigFormValues = z.infer<typeof configSchema>
 
@@ -75,6 +89,10 @@ export default function SantanderView() {
   const [testingConnection, setTestingConnection] = useState(false)
   const [testResult, setTestResult] = useState<TestConnectionResponse | null>(null)
 
+  // Teste via gateway Cloudflare Worker (executado pelo backend)
+  const [testingGateway, setTestingGateway] = useState(false)
+  const [gatewayResult, setGatewayResult] = useState<GatewayTestResponse | null>(null)
+
   const [requestingToken, setRequestingToken] = useState(false)
   const [tokenResult, setTokenResult] = useState<TokenResponse | null>(null)
 
@@ -90,6 +108,7 @@ export default function SantanderView() {
       client_id: '',
       beneficiary_code: '',
       name: 'Santander Sandbox Padrão',
+      gateway_url: '',
     },
   })
 
@@ -112,6 +131,7 @@ export default function SantanderView() {
           client_id: data.config.client_id || '',
           beneficiary_code: data.config.beneficiary_code || '',
           name: data.config.name || 'Santander Sandbox Padrão',
+          gateway_url: data.config.gateway_url || '',
         })
         if (data.config.beneficiary_code) {
           billForm.setValue('beneficiary_code', data.config.beneficiary_code)
@@ -160,6 +180,45 @@ export default function SantanderView() {
       setTestingConnection(false)
     }
   }
+
+  async function handleGatewayTest() {
+    setTestingGateway(true)
+    setGatewayResult(null)
+    try {
+      const res = await testSantanderGateway()
+      setGatewayResult(res)
+      if (res.success) {
+        toast.success(res.message || 'Gateway respondeu com token válido.')
+      } else {
+        toast.error(res.message || 'Falha no teste via gateway.')
+      }
+      await loadStatus()
+    } catch {
+      toast.error('Erro ao executar teste via gateway.')
+    } finally {
+      setTestingGateway(false)
+    }
+  }
+
+  const gatewayView = gatewayResult
+    ? {
+        ok: gatewayResult.success,
+        santanderHttp: gatewayResult.http_status,
+        gatewayHttp: gatewayResult.gateway_http_status,
+        expiresAt: gatewayResult.expires_at,
+        testedAt: gatewayResult.tested_at,
+        message: gatewayResult.message,
+      }
+    : status?.gateway_last_test
+      ? {
+          ok: status.gateway_last_test.status === 'success',
+          santanderHttp: status.gateway_last_test.http_status,
+          gatewayHttp: null,
+          expiresAt: null,
+          testedAt: status.gateway_last_test.tested_at,
+          message: status.gateway_last_test.summary,
+        }
+      : null
 
   async function handleRequestToken() {
     setRequestingToken(true)
@@ -369,6 +428,32 @@ export default function SantanderView() {
                         )}
                       />
 
+                      <FormField
+                        control={configForm.control}
+                        name="gateway_url"
+                        render={({ field }) => (
+                          <FormItem>
+                            <FormLabel className="text-xs text-zinc-300">
+                              URL do Gateway mTLS (Cloudflare Worker)
+                            </FormLabel>
+                            <FormDescription className="text-[11px] text-zinc-400">
+                              Endereço HTTPS do Worker. Opcional até o teste via gateway ser usado.
+                            </FormDescription>
+                            <FormControl>
+                              <Input
+                                type="url"
+                                placeholder="https://seu-gateway.workers.dev/auth/token"
+                                spellCheck={false}
+                                autoComplete="off"
+                                className="bg-[#181820] border-zinc-700/80 font-mono text-white placeholder:text-zinc-600 focus-visible:ring-orange-500"
+                                {...field}
+                              />
+                            </FormControl>
+                            <FormMessage className="text-xs text-red-400" />
+                          </FormItem>
+                        )}
+                      />
+
                       <div className="pt-2 flex flex-col sm:flex-row items-center gap-3">
                         <Button
                           type="submit"
@@ -400,6 +485,21 @@ export default function SantanderView() {
                             aria-hidden="true"
                           />
                           <span>Testar Conexão Sandbox</span>
+                        </Button>
+
+                        <Button
+                          type="button"
+                          variant="outline"
+                          onClick={handleGatewayTest}
+                          disabled={testingGateway || !configForm.watch('gateway_url')}
+                          className="w-full sm:w-auto border-zinc-800 text-zinc-300 hover:text-white hover:bg-zinc-800 text-xs gap-2"
+                        >
+                          {testingGateway ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                          ) : (
+                            <Shield className="h-3.5 w-3.5" aria-hidden="true" />
+                          )}
+                          <span>Testar Conexão Santander</span>
                         </Button>
                       </div>
                     </form>
@@ -457,6 +557,61 @@ export default function SantanderView() {
                     {testResult.notes && (
                       <p className="text-[11px] text-zinc-400 mt-1">{testResult.notes}</p>
                     )}
+                  </CardContent>
+                </Card>
+              )}
+
+              {/* Resultado do teste via gateway (Skip Cloud → Worker → Santander) */}
+              {gatewayView && (
+                <Card
+                  className={`border shadow-md ${gatewayView.ok ? 'bg-emerald-950/20 border-emerald-800/40' : 'bg-red-950/20 border-red-800/40'}`}
+                  aria-live="polite"
+                >
+                  <CardHeader className="pb-2">
+                    <CardTitle className="text-sm font-semibold flex items-center gap-2">
+                      {gatewayView.ok ? (
+                        <>
+                          <CheckCircle2 className="h-4 w-4 text-emerald-400" aria-hidden="true" />
+                          <span className="text-emerald-400">Conexão via Gateway Confirmada</span>
+                        </>
+                      ) : (
+                        <>
+                          <XCircle className="h-4 w-4 text-red-400" aria-hidden="true" />
+                          <span className="text-red-400">Falha no Teste via Gateway</span>
+                        </>
+                      )}
+                    </CardTitle>
+                  </CardHeader>
+                  <CardContent className="space-y-2 text-xs">
+                    <p className="text-zinc-300">{gatewayView.message}</p>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 p-2.5 rounded bg-black/40 font-mono text-[11px] text-zinc-400">
+                      <div>
+                        Status da conexão:{' '}
+                        <span className="text-zinc-200">
+                          {gatewayView.ok ? 'Conectado' : 'Falha'}
+                        </span>
+                      </div>
+                      <div>
+                        Código HTTP (Santander):{' '}
+                        <span className="text-zinc-200">{gatewayView.santanderHttp ?? '—'}</span>
+                      </div>
+                      <div>
+                        Código HTTP (gateway):{' '}
+                        <span className="text-zinc-200">{gatewayView.gatewayHttp ?? '—'}</span>
+                      </div>
+                      <div>
+                        Validade do token:{' '}
+                        <span className="text-zinc-200">
+                          {formatDateTime(gatewayView.expiresAt)}
+                        </span>
+                      </div>
+                      <div className="sm:col-span-2">
+                        Horário do último teste:{' '}
+                        <span className="text-zinc-200">
+                          {formatDateTime(gatewayView.testedAt)}
+                        </span>
+                      </div>
+                    </div>
                   </CardContent>
                 </Card>
               )}

@@ -12,6 +12,14 @@ export interface SantanderConfigData {
   last_connection_message?: string
   token_expires_at?: string | null
   has_valid_token?: boolean
+  gateway_url?: string
+}
+
+export interface GatewayLastTest {
+  status: string
+  http_status: number | null
+  tested_at: string
+  summary: string
 }
 
 export interface SantanderStatusResponse {
@@ -24,7 +32,9 @@ export interface SantanderStatusResponse {
     certificate_present: boolean
     private_key_present: boolean
     type: string
+    gateway_token_present?: boolean
   }
+  gateway_last_test?: GatewayLastTest | null
   mtls_spike: {
     supported_by_runtime: boolean
     reason: string
@@ -112,6 +122,7 @@ export async function saveSantanderConfig(data: {
   client_id: string
   beneficiary_code: string
   name?: string
+  gateway_url?: string
 }): Promise<{ success: boolean; message: string; config?: SantanderConfigData }> {
   return authFetch('/backend/v1/santander/save-config', {
     method: 'POST',
@@ -121,6 +132,26 @@ export async function saveSantanderConfig(data: {
 
 export async function testSantanderConnection(): Promise<TestConnectionResponse> {
   return authFetch<TestConnectionResponse>('/backend/v1/santander/test-connection', {
+    method: 'POST',
+  })
+}
+
+export interface GatewayTestResponse {
+  success: boolean
+  ok: boolean
+  gateway_http_status: number | null
+  http_status: number | null
+  expires_at: string | null
+  expires_in_seconds: number | null
+  has_valid_token: boolean
+  tested_at: string
+  duration_ms: number
+  message: string
+}
+
+/** Teste completo via gateway: a chamada ao Worker é feita pelo backend, nunca pelo navegador. */
+export async function testSantanderGateway(): Promise<GatewayTestResponse> {
+  return authFetch<GatewayTestResponse>('/backend/v1/santander/gateway-test', {
     method: 'POST',
   })
 }
