@@ -73,7 +73,7 @@ export default function DashboardView({ onNavigate }: DashboardViewProps) {
           <h1 className="text-2xl font-bold tracking-tight text-white flex items-center gap-2.5">
             Dashboard Geral
             <Badge className="bg-orange-600/20 text-orange-400 border border-orange-500/30 font-mono text-xs">
-              MHMIXX BOLETOS v0.0.1
+              MHMIXX BOLETOS v0.0.10
             </Badge>
           </h1>
           <p className="text-xs text-zinc-400 mt-1">
@@ -134,7 +134,7 @@ export default function DashboardView({ onNavigate }: DashboardViewProps) {
                 variant="outline"
                 className="border-orange-500/40 text-orange-400 bg-orange-950/20 text-[10px]"
               >
-                Sandbox Ativo
+                Sandbox / Produção (via Worker)
               </Badge>
             </div>
           </CardContent>
@@ -190,7 +190,7 @@ export default function DashboardView({ onNavigate }: DashboardViewProps) {
               <Lock className="h-4 w-4 text-orange-500" aria-hidden="true" />
             </div>
             <CardTitle className="text-xl font-bold text-white flex items-center gap-2">
-              <span className="text-orange-400">v0.0.1 Protegida</span>
+              <span className="text-orange-400">v0.0.10 Protegida</span>
             </CardTitle>
           </CardHeader>
           <CardContent className="space-y-2">

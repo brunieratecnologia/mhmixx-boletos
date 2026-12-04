@@ -1,8 +1,10 @@
 // pocketbase/hooks/santander_consult_bill.pb.js
-// Consulta individual de boleto pelo Nosso Número (ETAPA 03.1, v0.0.9).
-// Fluxo: painel → backend Skip (esta rota) → Worker mTLS (gateway) → Santander Sandbox.
-// O Worker mantém o Access Token internamente (mesmo fluxo da /auth/token) e usa o
-// binding MTLS_CERT homologado; esta rota só encaminha convênio + Nosso Número.
+// Consulta individual de boleto pelo Nosso Número (ETAPA 03.1, v0.0.9; produção na
+// ETAPA 04, v0.0.10). Fluxo: painel → backend Skip (esta rota) → Worker mTLS → Santander.
+// ETAPA 04: body { environment?: 'sandbox' | 'production' } escolhe a rota do Worker
+// (/bills ou /production/bills, destino fixo trust-open na produção) e a validação do
+// Nosso Número: Sandbox até 8 dígitos; Produção 1 a 12 dígitos SEM dígito verificador
+// (zeros à esquerda removidos AQUI, no lado Skip — ex.: 000000002558-5 → enviar 2558).
 // Nenhum segredo/token vai ao frontend ou aos logs; resposta sanitizada antes de sair.
 //
 // IMPORTANTE (JSVM do PocketBase): funções/variáveis de topo NÃO são visíveis dentro
@@ -10,7 +12,7 @@
 
 /**
  * POST /backend/v1/santander/consult-bill
- * Body: { bank_number: string, beneficiary_code?: string }
+ * Body: { bank_number: string, beneficiary_code?: string, environment?: 'sandbox' | 'production' }
  */
 routerAdd('POST', '/backend/v1/santander/consult-bill', (e) => {
   const auth = e.auth
@@ -57,7 +59,7 @@ routerAdd('POST', '/backend/v1/santander/consult-bill', (e) => {
       const log = new Record(logsCol)
       log.set('service', 'santander')
       log.set('operation', 'consult_bill')
-      log.set('environment', 'sandbox')
+      log.set('environment', logCtx.environment)
       log.set('status', logCtx.status)
       log.set('http_status', logCtx.httpStatus)
       log.set('duration_ms', logCtx.duration)
@@ -73,13 +75,29 @@ routerAdd('POST', '/backend/v1/santander/consult-bill', (e) => {
   const startTime = Date.now()
   const data = e.requestInfo().body || {}
 
-  const bankNumber = String(data.bank_number || data.bankNumber || '').trim()
+  const environment =
+    String(data.environment || 'sandbox') === 'production' ? 'production' : 'sandbox'
+  const envLabel = environment === 'production' ? 'Produção' : 'Sandbox'
+
+  let bankNumber = String(data.bank_number || data.bankNumber || '').trim()
   let beneficiaryCode = String(data.beneficiary_code || data.beneficiaryCode || '').trim()
 
   if (!bankNumber) {
     throw new BadRequestError('Informe o Nosso Número (bankNumber) do boleto para consultar.')
   }
-  if (!/^\d{1,8}$/.test(bankNumber)) {
+
+  if (environment === 'production') {
+    // Produção: aceita "2558", "000000002558" ou "000000002558-5" (DV descartado).
+    // O envio ao Worker é sempre SEM dígito verificador e SEM zeros à esquerda;
+    // o Worker valida 1 a 12 dígitos (Banknumber sem DV, conforme Especificação).
+    const core = String(bankNumber).split('-')[0].replace(/^0+/, '')
+    if (!/^\d{1,12}$/.test(core)) {
+      throw new BadRequestError(
+        'Nosso Número inválido para produção: informe de 1 a 12 dígitos, sem dígito verificador (ex.: 000000002558-5 → 2558).',
+      )
+    }
+    bankNumber = core
+  } else if (!/^\d{1,8}$/.test(bankNumber)) {
     throw new BadRequestError(
       'Nosso Número inválido: use somente dígitos, até 8 posições no Sandbox Santander.',
     )
@@ -87,7 +105,10 @@ routerAdd('POST', '/backend/v1/santander/consult-bill', (e) => {
 
   let config = null
   try {
-    config = e.app.findFirstRecordByFilter('santander_configs', "environment = 'sandbox'")
+    config = e.app.findFirstRecordByFilter(
+      'santander_configs',
+      "environment = '" + environment + "'",
+    )
   } catch (_) {}
 
   if (!beneficiaryCode && config) {
@@ -103,7 +124,7 @@ routerAdd('POST', '/backend/v1/santander/consult-bill', (e) => {
   }
   if (!gatewayUrl) {
     throw new BadRequestError(
-      'URL do gateway (Worker Cloudflare) não configurada no painel Santander.',
+      'URL do gateway (Worker Cloudflare) não configurada no painel Santander (' + envLabel + ').',
     )
   }
 
@@ -118,7 +139,8 @@ routerAdd('POST', '/backend/v1/santander/consult-bill', (e) => {
 
   const gatewayEndpoint =
     gatewayUrl.replace(/\/+$/, '') +
-    '/bills?beneficiaryCode=' +
+    (environment === 'production' ? '/production/bills' : '/bills') +
+    '?beneficiaryCode=' +
     encodeURIComponent(beneficiaryCode) +
     '&bankNumber=' +
     encodeURIComponent(bankNumber)
@@ -146,6 +168,7 @@ routerAdd('POST', '/backend/v1/santander/consult-bill', (e) => {
   if (callError || !gwRes) {
     const errorMsg = callError ? String(callError) : 'Nenhuma resposta do gateway (Worker).'
     writeLog({
+      environment: environment,
       status: 'error',
       httpStatus: 502,
       duration: duration,
@@ -155,7 +178,8 @@ routerAdd('POST', '/backend/v1/santander/consult-bill', (e) => {
         bank_number: bankNumber,
         gateway_error_stage: 'transport',
       },
-      summary: 'Falha de comunicação com o gateway (Worker) na consulta de boleto',
+      summary:
+        'Falha de comunicação com o gateway (Worker) na consulta de boleto (' + envLabel + ')',
       errorMessage: sanitizeText(errorMsg),
     })
 
@@ -164,6 +188,7 @@ routerAdd('POST', '/backend/v1/santander/consult-bill', (e) => {
       error_code: 'GATEWAY_ERROR',
       message: 'Falha ao comunicar com o gateway de consulta (Worker Cloudflare).',
       technical_details: sanitizeText(errorMsg),
+      environment: environment,
       duration_ms: duration,
     })
   }
@@ -195,6 +220,7 @@ routerAdd('POST', '/backend/v1/santander/consult-bill', (e) => {
           'Falha na consulta de boleto via gateway.'
 
     writeLog({
+      environment: environment,
       status: gwStatus === 404 ? 'warning' : 'error',
       httpStatus: gwStatus,
       duration: duration,
@@ -213,6 +239,7 @@ routerAdd('POST', '/backend/v1/santander/consult-bill', (e) => {
       success: false,
       error_code: gwStatus === 404 ? 'BILL_NOT_FOUND' : 'GATEWAY_ERROR',
       message: friendly,
+      environment: environment,
       gateway: {
         error_stage: errorStage,
         http_status: sanitizeNumber(gwBody && gwBody.http_status),
@@ -234,7 +261,7 @@ routerAdd('POST', '/backend/v1/santander/consult-bill', (e) => {
   const payerDocKind = payerDoc.length === 11 ? 'CPF' : payerDoc.length === 14 ? 'CNPJ' : null
 
   const normalized = {
-    environment: 'sandbox',
+    environment: environment,
     beneficiary_code:
       sanitizeText(content.beneficiaryCode) ||
       sanitizeText(bill.beneficiaryCode) ||
@@ -262,11 +289,12 @@ routerAdd('POST', '/backend/v1/santander/consult-bill', (e) => {
   const overdue = Boolean(dueDateObj && startOfDay(dueDateObj) < startOfDay(new Date()))
 
   writeLog({
+    environment: environment,
     status: 'success',
     httpStatus: gwStatus,
     duration: duration,
     authEmail: auth.email || 'admin',
-    summary: 'Consulta de boleto concluída via gateway (Worker) — Sandbox',
+    summary: 'Consulta de boleto concluída via gateway (Worker) — ' + envLabel,
     errorMessage: null,
     details: {
       beneficiary_code: beneficiaryCode,
@@ -282,7 +310,7 @@ routerAdd('POST', '/backend/v1/santander/consult-bill', (e) => {
     query: {
       beneficiary_code: normalized.beneficiary_code,
       bank_number: normalized.bank_number,
-      environment: 'sandbox',
+      environment: environment,
     },
     bill: normalized,
     overdue: overdue,

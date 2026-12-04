@@ -1,11 +1,15 @@
-# Gateway mTLS do Santander Sandbox (Cloudflare Worker)
+# Gateway mTLS do Santander (Cloudflare Worker) — Sandbox e Produção
 
-Este Worker é um **gateway** que recebe uma requisição autenticada, faz a autenticação OAuth 2.0 (`client_credentials`) no Santander Sandbox **usando o seu certificado de cliente (mTLS)** e devolve apenas o status e a validade do token.
+Este Worker é um **gateway** que recebe uma requisição autenticada, faz a autenticação OAuth 2.0 (`client_credentials`) no Santander **usando o seu certificado de cliente (mTLS)** e devolve apenas o status e a validade do token. A partir da Etapa 04 (v0.0.10), ele também expõe as rotas de **produção**, com secrets exclusivos e cache de token independente.
 
 - Você faz o deploy **na sua máquina Windows**, com a sua conta Cloudflare (plano gratuito). Nada disso é implantado pelo projeto.
-- O Worker **não** expõe proxy genérico: existe só a rota `POST /auth/token`. Qualquer outra rota responde `404`.
-- O destino do Santander é fixo no código: `https://trust-sandbox.api.santander.com.br/auth/oauth/v2/token`.
-- O token de acesso fica só na memória do Worker e **nunca** é devolvido ou registrado.
+- O Worker **não** expõe proxy genérico. Rotas existentes (todas autenticadas pelo mesmo Bearer `SANTANDER_GATEWAY_TOKEN`):
+  - **Sandbox:** `POST /auth/token` e `GET /bills`
+  - **Produção (Etapa 04):** `POST /production/auth/token` e `GET /production/bills`
+- Os destinos são fixos no código: Sandbox em `trust-sandbox.api.santander.com.br`; Produção em `trust-open.api.santander.com.br`.
+- O token de acesso fica só na memória do Worker, em **caches separados por ambiente**, e **nunca** é devolvido ou registrado. Uma falha de autenticação de produção não afeta o token do Sandbox (e vice-versa).
+- **Secrets exclusivos por ambiente:** Sandbox usa `SANTANDER_CLIENT_ID` / `SANTANDER_CLIENT_SECRET`; Produção usa `SANTANDER_PROD_CLIENT_ID` / `SANTANDER_PROD_CLIENT_SECRET` (não reutiliza os do Sandbox). Nas consultas de produção, o header `X-Application-Key` recebe o `SANTANDER_PROD_CLIENT_ID`.
+- **bankNumber de produção:** 1 a 12 dígitos, **sem dígito verificador** (ex.: `000000002558-5` → enviar `2558`; zeros à esquerda são removidos no lado Skip). No Sandbox permanecem até 8 dígitos.
 
 > **Regra de ouro:** o arquivo `key.pem` é a **chave privada** do seu certificado. Ele nunca deve ser enviado para o GitHub, colado em chats ou guardado dentro da pasta do projeto.
 
@@ -142,6 +146,17 @@ npx wrangler secret put SANTANDER_CLIENT_SECRET
 ```
 
 Cada comando pede o valor no terminal (digite ou cole e pressione Enter). Nada aparece na tela.
+
+### 4.1.1 Credenciais de PRODUÇÃO (Etapa 04)
+
+As rotas de produção usam secrets **exclusivos** — não reutilizam os do Sandbox. Se ainda não cadastrou:
+
+```powershell
+npx wrangler secret put SANTANDER_PROD_CLIENT_ID
+npx wrangler secret put SANTANDER_PROD_CLIENT_SECRET
+```
+
+Sem eles, `POST /production/auth/token` responde `500` com `error_stage: "config"`. As rotas do Sandbox continuam funcionando normalmente mesmo sem os secrets de produção, e vice-versa.
 
 ### 4.2 Token do gateway (a chave que protege o seu Worker)
 
@@ -368,3 +383,44 @@ git checkout -- worker/src/worker.js
 ```
 
 Isso reimplanta exatamente o código homologado da 0.0.8 (rota única `POST /auth/token`), sem alterar secrets, certificado ou `wrangler.toml`.
+
+---
+
+## ETAPA 04 — Rotas de produção (a partir da v0.0.10)
+
+O Worker expõe as rotas de produção com destino **fixo** em `https://trust-open.api.santander.com.br`. Nenhum parâmetro troca o destino: o ambiente é definido pelo caminho da rota.
+
+| Rota | Método | Destino fixo (Santander) |
+|---|---|---|
+| `/production/auth/token` | POST | `https://trust-open.api.santander.com.br/auth/oauth/v2/token` |
+| `/production/bills` | GET | `https://trust-open.api.santander.com.br/collection_bill_management/v2/bills` |
+
+- **Autenticação de entrada:** o mesmo Bearer `SANTANDER_GATEWAY_TOKEN` das rotas do Sandbox.
+- **mTLS:** o mesmo binding `MTLS_CERT` (`santander-client-v2`); nenhum certificado novo.
+- **Secrets:** exclusivos de produção (`SANTANDER_PROD_CLIENT_ID` / `SANTANDER_PROD_CLIENT_SECRET`); `X-Application-Key` nas consultas de produção recebe `SANTANDER_PROD_CLIENT_ID`.
+- **Cache de token:** independente por ambiente (`cachedProdToken` / `pendingProdRequest`), sem compartilhar nada com o Sandbox.
+
+### Validação (PowerShell)
+
+```powershell
+$base = "https://mhmixx-boletos-gateway.<seu-subdominio>.workers.dev"
+$gw   = Read-Host "Cole o SANTANDER_GATEWAY_TOKEN"
+
+# Token de produção
+Invoke-RestMethod -Method Post -Uri "$base/production/auth/token" -Headers @{ Authorization = "Bearer $gw" }
+
+# Consulta individual de produção (convênio + Nosso Número sem dígito verificador)
+curl.exe -i "$base/production/bills?beneficiaryCode=SEU_CONVENIO&bankNumber=2558" -H "Authorization: Bearer $gw"
+
+# Sem token -> 401 (igual ao Sandbox)
+curl.exe -i "$base/production/bills?beneficiaryCode=X&bankNumber=2558"
+
+# As rotas do Sandbox continuam intactas
+Invoke-RestMethod -Method Post -Uri "$base/auth/token" -Headers @{ Authorization = "Bearer $gw" }
+```
+
+Resposta de **sucesso** do token de produção:
+
+```json
+{ "ok": true, "environment": "production", "http_status": 200, "expires_at": "2026-01-01T12:00:00.000Z", "expires_in_seconds": 3600 }
+```

@@ -37,6 +37,7 @@ import {
   FormMessage,
 } from '@/components/ui/form'
 import { Input } from '@/components/ui/input'
+import { Label } from '@/components/ui/label'
 import { Badge } from '@/components/ui/badge'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import {
@@ -51,6 +52,7 @@ import {
   TestConnectionResponse,
   TokenResponse,
   BillConsultResponse,
+  SantanderEnvironment,
 } from '@/services/santander'
 import { toast } from 'sonner'
 
@@ -100,6 +102,9 @@ export default function SantanderView() {
   const [consultingBill, setConsultingBill] = useState(false)
   const [billResult, setBillResult] = useState<BillConsultResponse | null>(null)
   const [copiedJson, setCopiedJson] = useState(false)
+
+  // ETAPA 04 (v0.0.10): seleção de ambiente para gateway-test e consulta
+  const [environment, setEnvironment] = useState<SantanderEnvironment>('sandbox')
 
   const configForm = useForm<ConfigFormValues>({
     resolver: zodResolver(configSchema),
@@ -185,7 +190,7 @@ export default function SantanderView() {
     setTestingGateway(true)
     setGatewayResult(null)
     try {
-      const res = await testSantanderGateway()
+      const res = await testSantanderGateway(environment)
       setGatewayResult(res)
       if (res.success) {
         toast.success(res.message || 'Gateway respondeu com token válido.')
@@ -246,10 +251,15 @@ export default function SantanderView() {
       const res = await consultSantanderBill({
         bank_number: values.bank_number,
         beneficiary_code: values.beneficiary_code || configForm.getValues('beneficiary_code'),
+        environment,
       })
       setBillResult(res)
       if (res.success) {
-        toast.success('Boleto consultado com sucesso no Santander Sandbox!')
+        toast.success(
+          environment === 'production'
+            ? 'Boleto consultado com sucesso no Santander Produção!'
+            : 'Boleto consultado com sucesso no Santander Sandbox!',
+        )
       } else {
         toast.error(res.message || 'Resposta com erro da API de boletos.')
       }
@@ -277,8 +287,14 @@ export default function SantanderView() {
           <h1 className="text-2xl font-bold tracking-tight text-white flex items-center gap-2.5">
             <Building2 className="h-6 w-6 text-orange-500" aria-hidden="true" />
             Integrações Santander
-            <Badge className="bg-orange-950/40 border border-orange-500/30 text-orange-400 font-mono text-xs">
-              Sandbox Oficial
+            <Badge
+              className={
+                environment === 'production'
+                  ? 'bg-red-950/40 border border-red-500/30 text-red-400 font-mono text-xs'
+                  : 'bg-orange-950/40 border border-orange-500/30 text-orange-400 font-mono text-xs'
+              }
+            >
+              {environment === 'production' ? 'Produção' : 'Sandbox Oficial'}
             </Badge>
           </h1>
           <p className="text-xs text-zinc-400 mt-1">
@@ -287,10 +303,49 @@ export default function SantanderView() {
           </p>
         </div>
 
-        {/* Security Tag */}
-        <div className="flex items-center gap-2 bg-zinc-900/80 border border-zinc-800 px-3 py-1.5 rounded-lg text-xs text-zinc-300">
-          <Shield className="h-4 w-4 text-orange-500 shrink-0" aria-hidden="true" />
-          <span>Produção Bloqueada • Somente Consulta</span>
+        {/* ETAPA 04 (v0.0.10): seleção de ambiente Sandbox / Produção */}
+        <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+          <div
+            role="radiogroup"
+            aria-label="Selecionar ambiente Santander"
+            className="flex items-center bg-zinc-900/80 border border-zinc-800 rounded-lg p-1 gap-1"
+          >
+            <button
+              type="button"
+              role="radio"
+              aria-checked={environment === 'sandbox'}
+              onClick={() => setEnvironment('sandbox')}
+              className={`px-3 py-1.5 rounded-md text-xs font-medium transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-orange-500 ${
+                environment === 'sandbox'
+                  ? 'bg-orange-600 text-white'
+                  : 'text-zinc-400 hover:text-white hover:bg-zinc-800'
+              }`}
+            >
+              Sandbox
+            </button>
+            <button
+              type="button"
+              role="radio"
+              aria-checked={environment === 'production'}
+              onClick={() => setEnvironment('production')}
+              className={`px-3 py-1.5 rounded-md text-xs font-medium transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-red-500 ${
+                environment === 'production'
+                  ? 'bg-red-700 text-white'
+                  : 'text-zinc-400 hover:text-white hover:bg-zinc-800'
+              }`}
+            >
+              Produção
+            </button>
+          </div>
+
+          {/* Security Tag */}
+          <div className="flex items-center gap-2 bg-zinc-900/80 border border-zinc-800 px-3 py-1.5 rounded-lg text-xs text-zinc-300">
+            <Shield
+              className={`h-4 w-4 shrink-0 ${environment === 'production' ? 'text-red-500' : 'text-orange-500'}`}
+              aria-hidden="true"
+            />
+            <span>Somente Consulta • Sem emissão/alteração de boletos</span>
+          </div>
         </div>
       </div>
 
@@ -690,14 +745,17 @@ export default function SantanderView() {
             <CardHeader>
               <CardTitle className="text-base font-semibold text-white flex items-center gap-2">
                 <Clock className="h-4 w-4 text-orange-500" aria-hidden="true" />
-                Solicitação de Access Token OAuth 2.0 (Sandbox)
+                Solicitação de Access Token OAuth 2.0
               </CardTitle>
               <CardDescription className="text-xs text-zinc-400">
                 Executa POST para{' '}
                 <span className="font-mono text-zinc-300">
-                  https://trust-sandbox.api.santander.com.br/auth/oauth/v2/token
+                  {environment === 'production'
+                    ? 'https://trust-open.api.santander.com.br/auth/oauth/v2/token'
+                    : 'https://trust-sandbox.api.santander.com.br/auth/oauth/v2/token'}
                 </span>{' '}
-                usando Client Credentials com autenticação mTLS.
+                usando Client Credentials com autenticação mTLS
+                {environment === 'production' ? ' (rota de produção do Worker)' : ''}.
               </CardDescription>
             </CardHeader>
             <CardContent className="space-y-4">
@@ -856,7 +914,8 @@ export default function SantanderView() {
             <CardHeader>
               <CardTitle className="text-base font-semibold text-white flex items-center gap-2">
                 <Search className="h-4 w-4 text-orange-500" aria-hidden="true" />
-                Consulta Individual de Boleto (Sandbox)
+                Consulta Individual de Boleto (
+                {environment === 'production' ? 'Produção' : 'Sandbox'})
               </CardTitle>
               <CardDescription className="text-xs text-zinc-400">
                 Realiza requisição GET em{' '}

@@ -66,8 +66,10 @@ export interface TestConnectionResponse {
   notes?: string
 }
 
+export type SantanderEnvironment = 'sandbox' | 'production'
+
 export interface SantanderBill {
-  environment: 'sandbox'
+  environment: SantanderEnvironment
   beneficiary_code: string
   bank_number: string
   client_number: string | null
@@ -168,6 +170,7 @@ export async function testSantanderConnection(): Promise<TestConnectionResponse>
 export interface GatewayTestResponse {
   success: boolean
   ok: boolean
+  environment?: SantanderEnvironment
   gateway_http_status: number | null
   http_status: number | null
   expires_at: string | null
@@ -178,10 +181,14 @@ export interface GatewayTestResponse {
   message: string
 }
 
-/** Teste completo via gateway: a chamada ao Worker é feita pelo backend, nunca pelo navegador. */
-export async function testSantanderGateway(): Promise<GatewayTestResponse> {
+/** Teste completo via gateway: a chamada ao Worker é feita pelo backend, nunca pelo navegador.
+ *  ETAPA 04 (v0.0.10): `environment` escolhe a rota do Worker (/auth/token ou /production/auth/token). */
+export async function testSantanderGateway(
+  environment: SantanderEnvironment = 'sandbox',
+): Promise<GatewayTestResponse> {
   return authFetch<GatewayTestResponse>('/backend/v1/santander/gateway-test', {
     method: 'POST',
+    body: JSON.stringify({ environment }),
   })
 }
 
@@ -194,6 +201,7 @@ export async function requestSantanderToken(): Promise<TokenResponse> {
 export async function consultSantanderBill(params: {
   bank_number: string
   beneficiary_code?: string
+  environment?: SantanderEnvironment
 }): Promise<BillConsultResponse> {
   return authFetch<BillConsultResponse>('/backend/v1/santander/consult-bill', {
     method: 'POST',

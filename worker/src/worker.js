@@ -1,28 +1,44 @@
 /**
- * MHMIXX BOLETOS — gateway mTLS para o Santander Sandbox (Cloudflare Worker).
+ * MHMIXX BOLETOS — gateway mTLS para o Santander (Cloudflare Worker).
+ *
+ * Ambientes: Sandbox (homologado) e Produção (Etapa 04), com caminhos distintos:
+ * - Sandbox:    POST /auth/token          e GET /bills
+ * - Produção:   POST /production/auth/token e GET /production/bills
  *
  * Funções:
- * 1. Obter o access token OAuth 2.0 (client_credentials) do Santander Sandbox,
+ * 1. Obter o access token OAuth 2.0 (client_credentials) do Santander,
  *    passando pelo binding de certificado de cliente (mTLS) env.MTLS_CERT.
  * 2. Consulta individual de boleto pelo Nosso Número (bankNumber), usando o
- *    mesmo Access Token mantido internamente pelo Worker.
+ *    Access Token mantido internamente pelo Worker.
  *
  * Regras de segurança:
  * - Nenhum fetch global: a saída ao Santander sempre usa env.MTLS_CERT.fetch.
  * - Destinatários fixos no código (sem proxy genérico, sem URL por parâmetro).
- * - Credenciais só em Secrets do Wrangler (SANTANDER_CLIENT_ID, SANTANDER_CLIENT_SECRET).
- * - O token fica somente em memória e nunca é devolvido nem registrado.
+ * - Credenciais só em Secrets do Wrangler: Sandbox usa SANTANDER_CLIENT_ID /
+ *   SANTANDER_CLIENT_SECRET; Produção usa SANTANDER_PROD_CLIENT_ID /
+ *   SANTANDER_PROD_CLIENT_SECRET (não reutiliza os do Sandbox).
+ * - O token fica somente em memória, em caches SEPARADOS por ambiente, e nunca
+ *   é devolvido nem registrado. Falha de um ambiente não afeta o outro.
  * - Nenhum console.log: não registrar segredos, tokens, corpos ou headers.
  * - Erros do Santander são devolvidos só como diagnóstico sanitizado e truncado;
  *   o corpo bruto nunca é devolvido inteiro.
  * - Redirecionamentos automáticos são bloqueados (redirect: "manual").
  */
 
+// --- Destinos fixos: Sandbox ---
 const SANTANDER_TOKEN_URL = 'https://trust-sandbox.api.santander.com.br/auth/oauth/v2/token'
 const SANTANDER_BILLS_URL =
   'https://trust-sandbox.api.santander.com.br/collection_bill_management/v2/bills'
+// --- Destinos fixos: Produção (Etapa 04) ---
+const SANTANDER_PROD_TOKEN_URL = 'https://trust-open.api.santander.com.br/auth/oauth/v2/token'
+const SANTANDER_PROD_BILLS_URL =
+  'https://trust-open.api.santander.com.br/collection_bill_management/v2/bills'
+
 const ROUTE_TOKEN = '/auth/token'
 const ROUTE_BILLS = '/bills'
+const ROUTE_PROD_TOKEN = '/production/auth/token'
+const ROUTE_PROD_BILLS = '/production/bills'
+
 // Renova o token 60 segundos antes de expirar.
 const REFRESH_MARGIN_MS = 60_000
 // Limites de tamanho do diagnóstico devolvido ao chamador.
@@ -37,13 +53,20 @@ const TRACE_HEADERS = [
   'traceparent',
   'cf-ray',
 ]
-// Sandbox Santander: bankNumber com 8 dígitos (produção aceita até 13).
+// Sandbox Santander: bankNumber com até 8 dígitos.
 const BANK_NUMBER_PATTERN = /^\d{1,8}$/
+// Produção: bankNumber com 1 a 12 dígitos, sem dígito verificador
+// (zeros à esquerda são removidos no lado Skip; o Worker valida 1-12).
+const BANK_NUMBER_PROD_PATTERN = /^\d{1,12}$/
 const BENEFICIARY_CODE_PATTERN = /^\d{1,9}$/
 
-// Cache em memória (vive apenas enquanto a instância do Worker estiver ativa).
+// --- Cache em memória, SEPARADO por ambiente (nada compartilhado) ---
+// Sandbox: vive apenas enquanto a instância do Worker estiver ativa.
 let cachedToken = null // { value: string, expiresAtMs: number }
-let pendingRequest = null // evita várias chamadas simultâneas ao Santander
+let pendingRequest = null // evita várias chamadas simultâneas ao Santander Sandbox
+// Produção (Etapa 04): cache independente; falha de produção não afeta o Sandbox.
+let cachedProdToken = null
+let pendingProdRequest = null
 
 export default {
   async fetch(request, env) {
@@ -61,7 +84,7 @@ export default {
       return json(result.body, result.status)
     }
 
-    // --- Rota 2: GET /bills?beneficiaryCode=&bankNumber= (nova, consulta individual) ---
+    // --- Rota 2: GET /bills?beneficiaryCode=&bankNumber= (homologada; preservada) ---
     if (url.pathname === ROUTE_BILLS) {
       if (request.method !== 'GET') {
         return json({ ok: false, error: 'Método não permitido.' }, 405, { Allow: 'GET' })
@@ -70,6 +93,29 @@ export default {
         return json({ ok: false, error: 'Não autorizado.' }, 401, { 'WWW-Authenticate': 'Bearer' })
       }
       return handleBillConsult(url, env)
+    }
+
+    // --- Rota 3: POST /production/auth/token (Etapa 04) ---
+    if (url.pathname === ROUTE_PROD_TOKEN) {
+      if (request.method !== 'POST') {
+        return json({ ok: false, error: 'Método não permitido.' }, 405, { Allow: 'POST' })
+      }
+      if (!(await isAuthorized(request, env))) {
+        return json({ ok: false, error: 'Não autorizado.' }, 401, { 'WWW-Authenticate': 'Bearer' })
+      }
+      const result = await getProdTokenStatus(env)
+      return json(result.body, result.status)
+    }
+
+    // --- Rota 4: GET /production/bills?beneficiaryCode=&bankNumber= (Etapa 04) ---
+    if (url.pathname === ROUTE_PROD_BILLS) {
+      if (request.method !== 'GET') {
+        return json({ ok: false, error: 'Método não permitido.' }, 405, { Allow: 'GET' })
+      }
+      if (!(await isAuthorized(request, env))) {
+        return json({ ok: false, error: 'Não autorizado.' }, 401, { 'WWW-Authenticate': 'Bearer' })
+      }
+      return handleProdBillConsult(url, env)
     }
 
     return json({ ok: false, error: 'Não encontrado.' }, 404)
@@ -94,6 +140,10 @@ async function safeEqual(a, b) {
   const [hashA, hashB] = await Promise.all([sha256(a), sha256(b)])
   return crypto.subtle.timingSafeEqual(hashA, hashB)
 }
+
+// ==========================================================================
+// SANDBOX (homologado — código preservado sem alterações de comportamento)
+// ==========================================================================
 
 /** Consulta individual de boleto: GET /bills?beneficiaryCode=&bankNumber= */
 async function handleBillConsult(url, env) {
@@ -148,14 +198,17 @@ async function handleBillConsult(url, env) {
     })
   } catch (err) {
     // Sem Response possível: devolve JSON sanitizado (falha de transporte TLS/rede).
-    return json(502, {
-      ok: false,
-      http_status: null,
-      error_stage: 'transport',
-      error: 'Falha de transporte TLS com o Santander (sem resposta HTTP).',
-      transport_message: sanitize(err && err.message, env),
-      elapsed_ms: Date.now() - startedAt,
-    })
+    return json(
+      {
+        ok: false,
+        http_status: null,
+        error_stage: 'transport',
+        error: 'Falha de transporte TLS com o Santander (sem resposta HTTP).',
+        transport_message: sanitize(err && err.message, env),
+        elapsed_ms: Date.now() - startedAt,
+      },
+      502,
+    )
   }
 
   const elapsedMs = Date.now() - startedAt
@@ -169,14 +222,17 @@ async function handleBillConsult(url, env) {
 
   if (httpStatus >= 300 && httpStatus < 400) {
     // Redirecionamento bloqueado: resposta JSON sanitizada (só o host do Location).
-    return json(502, {
-      ok: false,
-      http_status: null,
-      ...base,
-      error_stage: 'redirect',
-      error: `Redirecionamento HTTP ${httpStatus} bloqueado: o gateway não segue redirecionamentos do Santander.`,
-      location_host: locationHost(upstream.headers.get('location')),
-    })
+    return json(
+      {
+        ok: false,
+        http_status: null,
+        ...base,
+        error_stage: 'redirect',
+        error: `Redirecionamento HTTP ${httpStatus} bloqueado: o gateway não segue redirecionamentos do Santander.`,
+        location_host: locationHost(upstream.headers.get('location')),
+      },
+      502,
+    )
   }
 
   if (httpStatus === 404) {
@@ -196,14 +252,17 @@ async function handleBillConsult(url, env) {
   if (!upstream.ok) {
     // Erros HTTP do Santander (400/401/403/500 etc.): JSON estruturado e sanitizado.
     const details = await readErrorDetails(upstream, env)
-    return json(502, {
-      ok: false,
-      http_status: null,
-      ...base,
-      error_stage: 'http',
-      error: `O Santander recusou a consulta (HTTP ${httpStatus}).`,
-      ...details,
-    })
+    return json(
+      {
+        ok: false,
+        http_status: null,
+        ...base,
+        error_stage: 'http',
+        error: `O Santander recusou a consulta (HTTP ${httpStatus}).`,
+        ...details,
+      },
+      502,
+    )
   }
 
   let data
@@ -211,13 +270,16 @@ async function handleBillConsult(url, env) {
     data = await upstream.json()
   } catch {
     // 2xx do Santander com corpo não-JSON: resposta estruturada, sem corpo bruto.
-    return json(502, {
-      ok: false,
-      http_status: null,
-      ...base,
-      error_stage: 'response',
-      error: 'Resposta da consulta do Santander não é JSON válido.',
-    })
+    return json(
+      {
+        ok: false,
+        http_status: null,
+        ...base,
+        error_stage: 'response',
+        error: 'Resposta da consulta do Santander não é JSON válido.',
+      },
+      502,
+    )
   }
 
   // Devolve a resposta do Santander sem filtros que possam ocultar dados:
@@ -264,7 +326,7 @@ async function getTokenStatus(env) {
   }
 }
 
-/** Garante uma única chamada ao Santander por vez. */
+/** Garante uma única chamada ao Santander Sandbox por vez. */
 function requestNewToken(env) {
   if (!pendingRequest) {
     pendingRequest = fetchNewToken(env).finally(() => {
@@ -381,8 +443,319 @@ function failure(gatewayStatus, fields) {
   }
 }
 
+// ==========================================================================
+// PRODUÇÃO (Etapa 04) — fluxo espelhado do Sandbox, com secrets exclusivos
+// (SANTANDER_PROD_CLIENT_ID / SANTANDER_PROD_CLIENT_SECRET), destinos fixos em
+// trust-open.api.santander.com.br e cache de token independente.
+// ==========================================================================
+
+/** Retorna apenas status e validade do token de PRODUÇÃO — nunca o próprio token. */
+async function getProdTokenStatus(env) {
+  if (!cachedProdToken || Date.now() >= cachedProdToken.expiresAtMs - REFRESH_MARGIN_MS) {
+    const outcome = await requestNewProdToken(env)
+    if (!outcome.ok) {
+      return { status: outcome.gateway_status, body: outcome.body }
+    }
+    cachedProdToken = outcome.token
+    return {
+      status: 200,
+      body: {
+        ok: true,
+        environment: 'production',
+        http_status: outcome.http_status,
+        expires_at: new Date(cachedProdToken.expiresAtMs).toISOString(),
+        expires_in_seconds: Math.max(
+          0,
+          Math.floor((cachedProdToken.expiresAtMs - Date.now()) / 1000),
+        ),
+      },
+    }
+  }
+
+  return {
+    status: 200,
+    body: {
+      ok: true,
+      environment: 'production',
+      http_status: 200,
+      expires_at: new Date(cachedProdToken.expiresAtMs).toISOString(),
+      expires_in_seconds: Math.max(
+        0,
+        Math.floor((cachedProdToken.expiresAtMs - Date.now()) / 1000),
+      ),
+    },
+  }
+}
+
+/** Garante uma única chamada ao Santander de PRODUÇÃO por vez (cache próprio). */
+function requestNewProdToken(env) {
+  if (!pendingProdRequest) {
+    pendingProdRequest = fetchNewProdToken(env).finally(() => {
+      pendingProdRequest = null
+    })
+  }
+  return pendingProdRequest
+}
+
+async function fetchNewProdToken(env) {
+  if (!env.SANTANDER_PROD_CLIENT_ID || !env.SANTANDER_PROD_CLIENT_SECRET) {
+    return failure(500, {
+      error_stage: 'config',
+      environment: 'production',
+      error:
+        'Credenciais de produção não configuradas no Worker (SANTANDER_PROD_CLIENT_ID / SANTANDER_PROD_CLIENT_SECRET).',
+    })
+  }
+
+  const form = new URLSearchParams()
+  form.set('client_id', env.SANTANDER_PROD_CLIENT_ID)
+  form.set('client_secret', env.SANTANDER_PROD_CLIENT_SECRET)
+  form.set('grant_type', 'client_credentials')
+
+  const startedAt = Date.now()
+  let upstream
+  try {
+    upstream = await env.MTLS_CERT.fetch(SANTANDER_PROD_TOKEN_URL, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        Accept: 'application/json',
+      },
+      body: form.toString(),
+      redirect: 'manual',
+    })
+  } catch (err) {
+    return failure(502, {
+      error_stage: 'transport',
+      environment: 'production',
+      error:
+        'Falha de transporte TLS com o Santander de produção (sem resposta HTTP). Verifique o certificado mTLS e o binding.',
+      transport_message: sanitize(err && err.message, env),
+      elapsed_ms: Date.now() - startedAt,
+    })
+  }
+
+  const elapsedMs = Date.now() - startedAt
+  const httpStatus = upstream.status
+  const base = {
+    environment: 'production',
+    http_status: httpStatus,
+    elapsed_ms: elapsedMs,
+    content_type: sanitize(upstream.headers.get('content-type') || undefined, env),
+    ...extractTraceId(upstream.headers),
+  }
+
+  if (httpStatus >= 300 && httpStatus < 400) {
+    return failure(502, {
+      ...base,
+      error_stage: 'redirect',
+      error: `Redirecionamento HTTP ${httpStatus} bloqueado: o gateway não segue redirecionamentos do Santander.`,
+      location_host: locationHost(upstream.headers.get('location')),
+    })
+  }
+
+  if (!upstream.ok) {
+    const details = await readErrorDetails(upstream, env)
+    return failure(502, {
+      ...base,
+      error_stage: 'http',
+      error: `O Santander de produção recusou a autenticação (HTTP ${httpStatus}).`,
+      ...details,
+    })
+  }
+
+  let data
+  try {
+    data = await upstream.json()
+  } catch {
+    return failure(502, {
+      ...base,
+      error_stage: 'response',
+      error: 'Resposta de autenticação do Santander de produção não é JSON válido.',
+    })
+  }
+
+  const expiresIn = Number(data && data.expires_in)
+  if (
+    typeof data?.access_token !== 'string' ||
+    !data.access_token ||
+    !Number.isFinite(expiresIn) ||
+    expiresIn <= 0
+  ) {
+    return failure(502, {
+      ...base,
+      error_stage: 'response',
+      error: 'Resposta de autenticação de produção do Santander sem token válido.',
+    })
+  }
+
+  return {
+    ok: true,
+    http_status: httpStatus,
+    token: { value: data.access_token, expiresAtMs: Date.now() + expiresIn * 1000 },
+  }
+}
+
 /**
- * Lê o corpo de um erro HTTP do Santander e extrai só campos de diagnóstico:
+ * Consulta individual de boleto em PRODUÇÃO:
+ * GET /production/bills?beneficiaryCode=&bankNumber=
+ * bankNumber: 1 a 12 dígitos, sem dígito verificador (ex.: 000000002558-5 → "2558",
+ * com zeros à esquerda removidos no lado Skip).
+ */
+async function handleProdBillConsult(url, env) {
+  const beneficiaryCode = (url.searchParams.get('beneficiaryCode') || '').trim()
+  const bankNumber = (url.searchParams.get('bankNumber') || '').trim()
+
+  if (!beneficiaryCode || !BENEFICIARY_CODE_PATTERN.test(beneficiaryCode)) {
+    return json(
+      { ok: false, error: 'Parâmetro beneficiaryCode inválido: informe o convênio em dígitos.' },
+      400,
+    )
+  }
+  if (!bankNumber || !BANK_NUMBER_PROD_PATTERN.test(bankNumber)) {
+    return json(
+      {
+        ok: false,
+        error:
+          'Parâmetro bankNumber inválido: informe o Nosso Número em dígitos, de 1 a 12 posições, sem dígito verificador (ex.: 000000002558-5 → 2558).',
+      },
+      400,
+    )
+  }
+
+  // Garante o Access Token de PRODUÇÃO (cache separado do Sandbox), sem devolvê-lo.
+  const tokenOutcome = await getProdTokenStatus(env)
+  if (!tokenOutcome.body || tokenOutcome.body.ok !== true) {
+    return json(
+      { ok: false, error_stage: 'token', ...(tokenOutcome.body || {}) },
+      tokenOutcome.status || 502,
+    )
+  }
+
+  const target =
+    SANTANDER_PROD_BILLS_URL +
+    '?beneficiaryCode=' +
+    encodeURIComponent(beneficiaryCode) +
+    '&bankNumber=' +
+    encodeURIComponent(bankNumber)
+
+  const startedAt = Date.now()
+  let upstream
+  try {
+    upstream = await env.MTLS_CERT.fetch(target, {
+      method: 'GET',
+      headers: {
+        Authorization: 'Bearer ' + cachedProdToken.value,
+        'X-Application-Key': env.SANTANDER_PROD_CLIENT_ID,
+        Accept: 'application/json',
+      },
+      redirect: 'manual',
+    })
+  } catch (err) {
+    return json(
+      {
+        ok: false,
+        environment: 'production',
+        http_status: null,
+        error_stage: 'transport',
+        error: 'Falha de transporte TLS com o Santander de produção (sem resposta HTTP).',
+        transport_message: sanitize(err && err.message, env),
+        elapsed_ms: Date.now() - startedAt,
+      },
+      502,
+    )
+  }
+
+  const elapsedMs = Date.now() - startedAt
+  const httpStatus = upstream.status
+  const base = {
+    environment: 'production',
+    http_status: httpStatus,
+    elapsed_ms: elapsedMs,
+    content_type: sanitize(upstream.headers.get('content-type') || undefined, env),
+    ...extractTraceId(upstream.headers),
+  }
+
+  if (httpStatus >= 300 && httpStatus < 400) {
+    return json(
+      {
+        ok: false,
+        environment: 'production',
+        http_status: null,
+        ...base,
+        error_stage: 'redirect',
+        error: `Redirecionamento HTTP ${httpStatus} bloqueado: o gateway não segue redirecionamentos do Santander.`,
+        location_host: locationHost(upstream.headers.get('location')),
+      },
+      502,
+    )
+  }
+
+  if (httpStatus === 404) {
+    return json(
+      {
+        ok: false,
+        environment: 'production',
+        error_stage: 'http',
+        http_status: 404,
+        error: 'Boleto não encontrado para o convênio e Nosso Número informados.',
+        ...base,
+      },
+      404,
+    )
+  }
+
+  if (!upstream.ok) {
+    const details = await readErrorDetails(upstream, env)
+    return json(
+      {
+        ok: false,
+        environment: 'production',
+        http_status: null,
+        ...base,
+        error_stage: 'http',
+        error: `O Santander de produção recusou a consulta (HTTP ${httpStatus}).`,
+        ...details,
+      },
+      502,
+    )
+  }
+
+  let data
+  try {
+    data = await upstream.json()
+  } catch {
+    return json(
+      {
+        ok: false,
+        environment: 'production',
+        http_status: null,
+        ...base,
+        error_stage: 'response',
+        error: 'Resposta da consulta do Santander de produção não é JSON válido.',
+      },
+      502,
+    )
+  }
+
+  return json(
+    {
+      ok: true,
+      environment: 'production',
+      error_stage: null,
+      http_status: httpStatus,
+      elapsed_ms: elapsedMs,
+      bill: data,
+    },
+    200,
+  )
+}
+
+// ==========================================================================
+// Utilitários comuns
+// ==========================================================================
+
+/** Lê o corpo de um erro HTTP do Santander e extrai só campos de diagnóstico:
  * código OAuth (error), descrição OAuth (error_description) e uma mensagem curta.
  * O corpo bruto nunca é devolvido.
  */
@@ -453,7 +826,8 @@ function locationHost(location) {
 
 /**
  * Sanitiza um texto vindo do Santander: remove tags HTML, mascara segredos
- * conhecidos e padrões de token, remove caracteres de controle e trunca.
+ * conhecidos (Sandbox E Produção) e padrões de token, remove caracteres de
+ * controle e trunca.
  */
 function sanitize(value, env) {
   if (typeof value !== 'string') return undefined
@@ -461,6 +835,8 @@ function sanitize(value, env) {
   for (const secret of [
     env?.SANTANDER_CLIENT_ID,
     env?.SANTANDER_CLIENT_SECRET,
+    env?.SANTANDER_PROD_CLIENT_ID,
+    env?.SANTANDER_PROD_CLIENT_SECRET,
     env?.SANTANDER_GATEWAY_TOKEN,
   ]) {
     if (secret && secret.length >= 4) out = out.split(secret).join('[redigido]')
@@ -474,6 +850,7 @@ function sanitize(value, env) {
   return out.length > MAX_MESSAGE_CHARS ? `${out.slice(0, MAX_MESSAGE_CHARS)}…` : out
 }
 
+/** Resposta JSON: json(body, status, extraHeaders) — status SEMPRE no 2º parâmetro. */
 function json(body, status, extraHeaders = {}) {
   return new Response(JSON.stringify(body), {
     status,
