@@ -50,6 +50,7 @@ import {
   SantanderEnvironment,
 } from '@/services/santander'
 import { toast } from 'sonner'
+import { extractBillPdfErrorBody } from '@/lib/santanderPdfError'
 
 /**
  * CORREÇÃO 01 — Nosso Número oficial: string de 1 a 13 dígitos.
@@ -97,9 +98,9 @@ const billSchema = z.object({
 
 type BillFormValues = z.infer<typeof billSchema>
 
-/** Versão exibida nas telas (v0.0.22 — allowlist do PDF com cft.santander.com.br,
- * host de distribuição do link SAS validado em teste real). */
-const APP_VERSION = '0.0.22'
+/** Versão exibida nas telas (v0.0.23 — PDF aceita application/octet-stream com
+ * assinatura %PDF- obrigatória; diagnóstico de assinatura e Content-Type). */
+const APP_VERSION = '0.0.23'
 
 /** Valor monetário no formato brasileiro (ex.: 332.55 → "R$ 332,55"). */
 function formatBRL(value: string | number | null | undefined): string {
@@ -357,17 +358,12 @@ export default function SantanderView() {
         toast.error(res.message || 'Falha na solicitação do PDF.')
       }
     } catch (err) {
-      // v0.0.21 — o hook devolve 502 com o diagnóstico sanitizado do Worker
-      // (error_stage, http_status, hostname bloqueado, estágio do bloqueio).
-      // Extraímos esse corpo (ClientResponseError.response.data) e exibimos no
-      // painel em vez da mensagem genérica de falha de comunicação.
+      // v0.0.23 — o hook devolve 502 (diagnóstico do Worker) ou 400 (BadRequestError)
+      // com corpo {message, ...}. O SDK entrega esse corpo em err.response; o helper
+      // extrai message, gateway e download para exibir a causa real no painel.
       setPdfStatus('error')
-      const body =
-        err && typeof err === 'object' && 'response' in err
-          ? ((err as { response?: { data?: unknown } }).response?.data ?? null)
-          : null
-      const data = body && typeof body === 'object' ? (body as BillPdfResponse) : null
-      if (data && (data.message || data.gateway || data.download)) {
+      const data = extractBillPdfErrorBody(err)
+      if (data) {
         setPdfResult(data)
         const msg = data.message || 'Falha na solicitação do PDF.'
         setPdfErrorMessage(msg)
@@ -390,13 +386,14 @@ export default function SantanderView() {
       const bin = window.atob(b64)
       const bytes = new Uint8Array(new ArrayBuffer(bin.length))
       for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i)
-      // Assinatura %PDF- conferida também aqui, antes de qualquer uso.
+      // Assinatura %PDF- (5 bytes: 25 50 44 46 2D), igual ao Worker.
       if (
         bytes.length < 5 ||
         bytes[0] !== 0x25 ||
         bytes[1] !== 0x50 ||
         bytes[2] !== 0x44 ||
-        bytes[3] !== 0x46
+        bytes[3] !== 0x46 ||
+        bytes[4] !== 0x2d
       ) {
         return null
       }
@@ -479,6 +476,19 @@ export default function SantanderView() {
     if (diag.link_has_authorization_params) parts.push('parâmetros de autorização: presentes')
     else if (diag.link_has_query) parts.push('parâmetros de autorização: ausentes')
     if (diag.storage_error_code) parts.push('erro do armazenamento: ' + diag.storage_error_code)
+    // v0.0.23 — validação de conteúdo do PDF.
+    if (diag.pdf_signature_ok !== null && diag.pdf_signature_ok !== undefined) {
+      parts.push('assinatura %PDF-: ' + (diag.pdf_signature_ok ? 'ok' : 'falha'))
+    }
+    if (diag.content_type_ok !== null && diag.content_type_ok !== undefined) {
+      parts.push('Content-Type aceito: ' + (diag.content_type_ok ? 'sim' : 'não'))
+    }
+    if (diag.original_content_type) {
+      parts.push('Content-Type de origem: ' + diag.original_content_type)
+    }
+    if (diag.normalized_content_type) {
+      parts.push('tipo normalizado: ' + diag.normalized_content_type)
+    }
     return parts.length ? parts.join(' · ') : null
   }
 

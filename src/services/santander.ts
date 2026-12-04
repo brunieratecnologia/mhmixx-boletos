@@ -329,6 +329,14 @@ export interface BillPdfDownloadDiag {
   download_followed_redirect: boolean
   storage_error_code: string | null
   elapsed_ms: number | null
+  /** v0.0.23 — assinatura %PDF- conferida pelo Worker (true/false). */
+  pdf_signature_ok?: boolean | null
+  /** v0.0.23 — Content-Type de origem aceito (application/pdf ou application/octet-stream). */
+  content_type_ok?: boolean | null
+  /** v0.0.23 — Content-Type exatamente como veio do Santander (sanitizado). */
+  original_content_type?: string | null
+  /** v0.0.23 — tipo após normalização do Worker (sempre application/pdf no sucesso). */
+  normalized_content_type?: string | null
 }
 
 /** Resposta do hook do PDF (ETAPA 06 — POST /backend/v1/santander/bill-pdf). */

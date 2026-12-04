@@ -256,6 +256,77 @@ test('v0.0.20: assinatura %PDF- é reconhecida e XML/HTML de erro do armazenamen
   assert.equal(looksLikePdf(decodeB64(encodeB64(htmlError))), false)
 })
 
+// ---------------------------------------------------------------------------
+// v0.0.23 — Espelho da validação de conteúdo do PDF (worker/src/worker.js):
+// aceita application/pdf e application/octet-stream SOMENTE com assinatura %PDF-
+// (5 bytes); qualquer outro Content-Type (XML/HTML/JSON) é rejeitado.
+// ---------------------------------------------------------------------------
+
+/** Espelho de acceptPdfContent (worker, v0.0.23). Devolve diagnóstico sem URL. */
+function acceptPdfContent(contentType, buffer) {
+  const ct = String(contentType || '')
+    .split(';')[0]
+    .trim()
+    .toLowerCase()
+  const contentTypeOk = ct === 'application/pdf' || ct === 'application/octet-stream'
+  const signatureOk = looksLikePdf(buffer)
+  return {
+    pdf_signature_ok: signatureOk,
+    content_type_ok: contentTypeOk,
+    original_content_type: ct || null,
+    normalized_content_type: signatureOk && contentTypeOk ? 'application/pdf' : null,
+    accepted: contentTypeOk && signatureOk,
+  }
+}
+
+const PDF_BYTES = decodeB64(encodeB64('%PDF-1.7\n%âãÏÓ\n'))
+
+test('v0.0.23: PDF válido com application/pdf é aceito e normalizado', () => {
+  const r = acceptPdfContent('application/pdf', PDF_BYTES)
+  assert.equal(r.accepted, true)
+  assert.equal(r.pdf_signature_ok, true)
+  assert.equal(r.content_type_ok, true)
+  assert.equal(r.original_content_type, 'application/pdf')
+  assert.equal(r.normalized_content_type, 'application/pdf')
+})
+
+test('v0.0.23: PDF válido com application/octet-stream é aceito e normalizado para application/pdf', () => {
+  const r = acceptPdfContent('application/octet-stream', PDF_BYTES)
+  assert.equal(r.accepted, true)
+  assert.equal(r.original_content_type, 'application/octet-stream')
+  assert.equal(r.normalized_content_type, 'application/pdf')
+})
+
+test('v0.0.23: Content-Type com parâmetros (charset) é comparado sem o parâmetro', () => {
+  const r = acceptPdfContent('application/pdf; charset=binary', PDF_BYTES)
+  assert.equal(r.accepted, true)
+})
+
+test('v0.0.23: binário sem assinatura %PDF- (5 bytes) é rejeitado', () => {
+  // 4 bytes corretos mas sem o '-' (0x2D) não bastam.
+  const semHifen = decodeB64(encodeB64('%PDF1.7 conteudo'))
+  const r = acceptPdfContent('application/octet-stream', semHifen)
+  assert.equal(r.pdf_signature_ok, false)
+  assert.equal(r.accepted, false)
+  assert.equal(r.normalized_content_type, null)
+  // Binário qualquer, sem assinatura alguma.
+  const lixo = Uint8Array.from([0x00, 0x01, 0x02, 0x03, 0x04, 0x05])
+  assert.equal(acceptPdfContent('application/pdf', lixo).accepted, false)
+})
+
+test('v0.0.23: XML e HTML são rejeitados mesmo com corpo que começa como texto', () => {
+  const xml = decodeB64(encodeB64('<?xml version="1.0"?><Error><Code>X</Code></Error>'))
+  const html = decodeB64(encodeB64('<!DOCTYPE html><html></html>'))
+  const rx = acceptPdfContent('application/xml', xml)
+  assert.equal(rx.content_type_ok, false)
+  assert.equal(rx.accepted, false)
+  const rh = acceptPdfContent('text/html', html)
+  assert.equal(rh.content_type_ok, false)
+  assert.equal(rh.accepted, false)
+  // Content-Type de PDF com corpo XML também é rejeitado pela assinatura.
+  assert.equal(acceptPdfContent('application/pdf', xml).accepted, false)
+})
+
 test('v0.0.21: bloqueio pela allowlist reporta hostname, estágio e redirects — nunca URL nem SAS', () => {
   // Espelho do diag de downloadBillPdf (worker/src/worker.js, v0.0.21).
   const blockedInitial = {
