@@ -147,7 +147,10 @@ async function handleBillConsult(url, env) {
       redirect: 'manual',
     })
   } catch (err) {
-    return failure(502, {
+    // Sem Response possível: devolve JSON sanitizado (falha de transporte TLS/rede).
+    return json(502, {
+      ok: false,
+      http_status: null,
       error_stage: 'transport',
       error: 'Falha de transporte TLS com o Santander (sem resposta HTTP).',
       transport_message: sanitize(err && err.message, env),
@@ -165,7 +168,10 @@ async function handleBillConsult(url, env) {
   }
 
   if (httpStatus >= 300 && httpStatus < 400) {
-    return failure(502, {
+    // Redirecionamento bloqueado: resposta JSON sanitizada (só o host do Location).
+    return json(502, {
+      ok: false,
+      http_status: null,
       ...base,
       error_stage: 'redirect',
       error: `Redirecionamento HTTP ${httpStatus} bloqueado: o gateway não segue redirecionamentos do Santander.`,
@@ -188,8 +194,11 @@ async function handleBillConsult(url, env) {
   }
 
   if (!upstream.ok) {
+    // Erros HTTP do Santander (400/401/403/500 etc.): JSON estruturado e sanitizado.
     const details = await readErrorDetails(upstream, env)
-    return failure(502, {
+    return json(502, {
+      ok: false,
+      http_status: null,
       ...base,
       error_stage: 'http',
       error: `O Santander recusou a consulta (HTTP ${httpStatus}).`,
@@ -201,7 +210,10 @@ async function handleBillConsult(url, env) {
   try {
     data = await upstream.json()
   } catch {
-    return failure(502, {
+    // 2xx do Santander com corpo não-JSON: resposta estruturada, sem corpo bruto.
+    return json(502, {
+      ok: false,
+      http_status: null,
       ...base,
       error_stage: 'response',
       error: 'Resposta da consulta do Santander não é JSON válido.',
