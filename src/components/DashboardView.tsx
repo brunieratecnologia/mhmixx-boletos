@@ -33,7 +33,10 @@ export default function DashboardView({ onNavigate }: DashboardViewProps) {
   async function loadData() {
     setLoading(true)
     try {
-      const [st, logs] = await Promise.all([getSantanderStatus(), fetchIntegrationLogs(5)])
+      const [st, logs] = await Promise.all([
+        getSantanderStatus('production'),
+        fetchIntegrationLogs(5),
+      ])
       setStatusData(st)
       setRecentLogs(logs)
     } catch (err) {
@@ -51,6 +54,7 @@ export default function DashboardView({ onNavigate }: DashboardViewProps) {
   const config = statusData?.config
   const hasValidToken = config?.has_valid_token
   const tokenExpiresAt = config?.token_expires_at
+  const activeEnv = statusData?.environment || config?.environment || 'production'
 
   const formatExpires = (dateStr?: string | null) => {
     if (!dateStr) return 'Nenhum token ativo'
@@ -58,8 +62,11 @@ export default function DashboardView({ onNavigate }: DashboardViewProps) {
       const date = new Date(dateStr)
       const now = new Date()
       const diffMin = Math.round((date.getTime() - now.getTime()) / 60000)
-      if (diffMin <= 0) return 'Expirado (' + date.toLocaleTimeString('pt-BR') + ')'
-      return `${diffMin} min restantes (até ${date.toLocaleTimeString('pt-BR')})`
+      if (diffMin <= 0)
+        return (
+          'Expirado (' + date.toLocaleTimeString('pt-BR', { timeZone: 'America/Sao_Paulo' }) + ')'
+        )
+      return `${diffMin} min restantes (até ${date.toLocaleTimeString('pt-BR', { timeZone: 'America/Sao_Paulo' })})`
     } catch {
       return dateStr
     }
@@ -73,11 +80,11 @@ export default function DashboardView({ onNavigate }: DashboardViewProps) {
           <h1 className="text-2xl font-bold tracking-tight text-white flex items-center gap-2.5">
             Dashboard Geral
             <Badge className="bg-orange-600/20 text-orange-400 border border-orange-500/30 font-mono text-xs">
-              MHMIXX BOLETOS v0.0.10
+              MHMIXX BOLETOS v0.0.12
             </Badge>
           </h1>
           <p className="text-xs text-zinc-400 mt-1">
-            Status operacional dos conectores bancários e visão de segurança do ambiente Sandbox.
+            Status operacional do gateway Santander (Produção padrão) e visão de segurança.
           </p>
         </div>
 
@@ -132,9 +139,15 @@ export default function DashboardView({ onNavigate }: DashboardViewProps) {
               <span className="text-zinc-500">Ambiente:</span>
               <Badge
                 variant="outline"
-                className="border-orange-500/40 text-orange-400 bg-orange-950/20 text-[10px]"
+                className={
+                  activeEnv === 'production'
+                    ? 'border-red-500/40 text-red-400 bg-red-950/20 text-[10px] uppercase font-mono'
+                    : 'border-orange-500/40 text-orange-400 bg-orange-950/20 text-[10px] uppercase font-mono'
+                }
               >
-                Sandbox / Produção (via Worker)
+                {activeEnv === 'production'
+                  ? 'Produção (via Gateway mTLS)'
+                  : 'Sandbox (via Gateway mTLS)'}
               </Badge>
             </div>
           </CardContent>
@@ -195,12 +208,13 @@ export default function DashboardView({ onNavigate }: DashboardViewProps) {
           </CardHeader>
           <CardContent className="space-y-2">
             <p className="text-xs text-zinc-400">
-              Produção, baixa e emissão estritamente bloqueadas por conformidade.
+              Consulta de boletos liberada; emissão, alteração, cancelamento, baixa e pagamento
+              seguem bloqueados por conformidade.
             </p>
             <div className="flex items-center justify-between pt-1 border-t border-zinc-800/80 text-[11px]">
               <span className="text-zinc-500">mTLS Handshake:</span>
               <Badge variant="outline" className="border-zinc-700 text-zinc-300 text-[10px]">
-                Spike Backend
+                Cloudflare Gateway mTLS
               </Badge>
             </div>
           </CardContent>
@@ -212,11 +226,11 @@ export default function DashboardView({ onNavigate }: DashboardViewProps) {
         <div className="space-y-1">
           <div className="text-sm font-semibold text-white flex items-center gap-2">
             <Server className="h-4 w-4 text-orange-500" aria-hidden="true" />
-            Gerenciamento Santander Sandbox
+            Gerenciamento Santander {activeEnv === 'production' ? 'Produção' : 'Sandbox'}
           </div>
           <p className="text-xs text-zinc-400 max-w-xl">
-            Configure o Client ID e código de convênio, solicite novo Access Token OAuth 2.0 e
-            execute consultas unitárias de boletos diretamente nos servidores Santander.
+            Configure os parâmetros do ambiente ativo, solicite novo Access Token OAuth 2.0 e
+            execute consultas unitárias de boletos via gateway Cloudflare mTLS.
           </p>
         </div>
         <Button
@@ -290,7 +304,9 @@ export default function DashboardView({ onNavigate }: DashboardViewProps) {
                   </div>
 
                   <div className="text-[11px] text-zinc-500 shrink-0 font-mono sm:text-right">
-                    {new Date(log.created).toLocaleString('pt-BR')}
+                    {new Date(log.created).toLocaleString('pt-BR', {
+                      timeZone: 'America/Sao_Paulo',
+                    })}
                   </div>
                 </div>
               ))}

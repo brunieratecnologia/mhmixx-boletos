@@ -46,7 +46,7 @@ import {
   testSantanderConnection,
   testSantanderGateway,
   GatewayTestResponse,
-  requestSantanderToken,
+  getSantanderToken,
   consultSantanderBill,
   SantanderStatusResponse,
   TestConnectionResponse,
@@ -57,7 +57,9 @@ import {
 import { toast } from 'sonner'
 
 const configSchema = z.object({
-  client_id: z.string().min(1, 'Informe o Client ID da aplicação Santander'),
+  // Em Produção o Client ID fica no Cloudflare Worker (SANTANDER_PROD_CLIENT_ID):
+  // aqui o campo é opcional e a exigência só vale para Sandbox (validada no save).
+  client_id: z.string().optional(),
   beneficiary_code: z.string().min(1, 'Informe o código do convênio (beneficiaryCode)'),
   name: z.string().min(1, 'Informe um nome de identificação'),
   gateway_url: z
@@ -71,7 +73,9 @@ const configSchema = z.object({
 function formatDateTime(value: string | null | undefined): string {
   if (!value) return '—'
   const d = new Date(value)
-  return Number.isNaN(d.getTime()) ? value : d.toLocaleString('pt-BR')
+  return Number.isNaN(d.getTime())
+    ? value
+    : d.toLocaleString('pt-BR', { timeZone: 'America/Sao_Paulo' })
 }
 
 type ConfigFormValues = z.infer<typeof configSchema>
@@ -103,8 +107,11 @@ export default function SantanderView() {
   const [billResult, setBillResult] = useState<BillConsultResponse | null>(null)
   const [copiedJson, setCopiedJson] = useState(false)
 
-  // ETAPA 04 (v0.0.10): seleção de ambiente para gateway-test e consulta
-  const [environment, setEnvironment] = useState<SantanderEnvironment>('sandbox')
+  // v0.0.12: Produção é o ambiente padrão para administradores autorizados;
+  // Sandbox permanece disponível para testes futuros.
+  const [environment, setEnvironment] = useState<SantanderEnvironment>('production')
+  const isProd = environment === 'production'
+  const envLabel = isProd ? 'Produção' : 'Sandbox'
 
   const configForm = useForm<ConfigFormValues>({
     resolver: zodResolver(configSchema),
@@ -126,16 +133,18 @@ export default function SantanderView() {
     },
   })
 
-  async function loadStatus() {
+  // v0.0.12: carrega o status e os campos da config DO ambiente selecionado —
+  // Sandbox e Produção têm linhas, dados e status independentes.
+  async function loadStatus(env: SantanderEnvironment) {
     setLoadingStatus(true)
     try {
-      const data = await getSantanderStatus()
+      const data = await getSantanderStatus(env)
       setStatus(data)
       if (data.config) {
         configForm.reset({
           client_id: data.config.client_id || '',
           beneficiary_code: data.config.beneficiary_code || '',
-          name: data.config.name || 'Santander Sandbox Padrão',
+          name: data.config.name || 'Santander ' + (env === 'production' ? 'Produção' : 'Sandbox'),
           gateway_url: data.config.gateway_url || '',
         })
         if (data.config.beneficiary_code) {
@@ -143,22 +152,31 @@ export default function SantanderView() {
         }
       }
     } catch {
-      toast.error('Erro ao buscar status do Santander')
+      toast.error('Erro ao buscar status do Santander (' + env + ')')
     } finally {
       setLoadingStatus(false)
     }
   }
 
   useEffect(() => {
-    loadStatus()
-  }, [])
+    loadStatus(environment)
+    // Resultados anteriores pertencem ao outro ambiente: limpa ao trocar.
+    setTestResult(null)
+    setGatewayResult(null)
+    setTokenResult(null)
+    setBillResult(null)
+  }, [environment])
 
   async function onSaveConfig(values: ConfigFormValues) {
+    if (!isProd && !(values.client_id || '').trim()) {
+      configForm.setError('client_id', { message: 'Informe o Client ID da aplicação Santander' })
+      return
+    }
     try {
-      const res = await saveSantanderConfig(values)
+      const res = await saveSantanderConfig({ ...values, environment })
       if (res.success) {
         toast.success(res.message || 'Configurações salvas com sucesso!')
-        await loadStatus()
+        await loadStatus(environment)
       } else {
         toast.error('Erro ao salvar configurações.')
       }
@@ -171,14 +189,14 @@ export default function SantanderView() {
     setTestingConnection(true)
     setTestResult(null)
     try {
-      const res = await testSantanderConnection()
+      const res = await testSantanderConnection(environment)
       setTestResult(res)
       if (res.reachable) {
         toast.success(res.message || 'Host Santander Sandbox alcançado!')
       } else {
         toast.error(res.message || 'Falha ao testar conectividade.')
       }
-      await loadStatus()
+      await loadStatus(environment)
     } catch {
       toast.error('Erro ao executar teste de conexão.')
     } finally {
@@ -197,7 +215,7 @@ export default function SantanderView() {
       } else {
         toast.error(res.message || 'Falha no teste via gateway.')
       }
-      await loadStatus()
+      await loadStatus(environment)
     } catch {
       toast.error('Erro ao executar teste via gateway.')
     } finally {
@@ -214,14 +232,14 @@ export default function SantanderView() {
         testedAt: gatewayResult.tested_at,
         message: gatewayResult.message,
       }
-    : status?.gateway_last_test
+    : status?.last_gateway_test
       ? {
-          ok: status.gateway_last_test.status === 'success',
-          santanderHttp: status.gateway_last_test.http_status,
+          ok: status.last_gateway_test.status === 'success',
+          santanderHttp: status.last_gateway_test.http_status,
           gatewayHttp: null,
           expiresAt: null,
-          testedAt: status.gateway_last_test.tested_at,
-          message: status.gateway_last_test.summary,
+          testedAt: status.last_gateway_test.tested_at,
+          message: status.last_gateway_test.summary,
         }
       : null
 
@@ -229,14 +247,14 @@ export default function SantanderView() {
     setRequestingToken(true)
     setTokenResult(null)
     try {
-      const res = await requestSantanderToken()
+      const res = await getSantanderToken(environment)
       setTokenResult(res)
       if (res.success) {
         toast.success(res.message || 'Access Token obtido!')
       } else {
         toast.error(res.message || 'Erro na obtenção do token.')
       }
-      await loadStatus()
+      await loadStatus(environment)
     } catch {
       toast.error('Erro ao solicitar token Santander.')
     } finally {
@@ -385,7 +403,7 @@ export default function SantanderView() {
                 <CardHeader>
                   <CardTitle className="text-base font-semibold text-white flex items-center gap-2">
                     <Key className="h-4 w-4 text-orange-500" aria-hidden="true" />
-                    Parâmetros da Aplicação Santander (Sandbox)
+                    Parâmetros da Aplicação Santander ({envLabel})
                   </CardTitle>
                   <CardDescription className="text-xs text-zinc-400">
                     Insira os identificadores não-sigilosos da sua aplicação no Portal Developers
@@ -423,35 +441,57 @@ export default function SantanderView() {
                         )}
                       />
 
-                      <FormField
-                        control={configForm.control}
-                        name="client_id"
-                        render={({ field }) => (
-                          <FormItem>
-                            <FormLabel className="text-xs text-zinc-300">
-                              Client ID (X-Application-Key){' '}
-                              <span className="text-orange-500" aria-hidden="true">
-                                *
-                              </span>
-                            </FormLabel>
-                            <FormDescription className="text-[11px] text-zinc-400">
-                              Identificador público da aplicação fornecido no portal Santander
-                              Developers.
-                            </FormDescription>
-                            <FormControl>
-                              <Input
-                                placeholder="ex: 12345678-abcd-1234-ef00-123456789abc"
-                                spellCheck={false}
-                                autoComplete="off"
-                                className="bg-[#181820] border-zinc-700/80 font-mono text-white placeholder:text-zinc-600 focus-visible:ring-orange-500"
-                                required
-                                {...field}
-                              />
-                            </FormControl>
-                            <FormMessage className="text-xs text-red-400" />
-                          </FormItem>
-                        )}
-                      />
+                      {isProd ? (
+                        <div
+                          className="p-3 rounded-lg bg-zinc-900/60 border border-zinc-800 space-y-1 text-xs"
+                          role="note"
+                        >
+                          <div className="flex items-center gap-2 font-medium text-zinc-200">
+                            <Lock className="h-4 w-4 text-emerald-400" aria-hidden="true" />
+                            Client ID e Client Secret gerenciados no Cloudflare Worker
+                          </div>
+                          <p className="text-zinc-400">
+                            Em Produção as credenciais OAuth ficam exclusivamente nos secrets{' '}
+                            <code className="font-mono text-zinc-300">
+                              SANTANDER_PROD_CLIENT_ID
+                            </code>{' '}
+                            e{' '}
+                            <code className="font-mono text-zinc-300">
+                              SANTANDER_PROD_CLIENT_SECRET
+                            </code>{' '}
+                            do Worker — não são cadastradas nem exibidas aqui.
+                          </p>
+                        </div>
+                      ) : (
+                        <FormField
+                          control={configForm.control}
+                          name="client_id"
+                          render={({ field }) => (
+                            <FormItem>
+                              <FormLabel className="text-xs text-zinc-300">
+                                Client ID (X-Application-Key){' '}
+                                <span className="text-orange-500" aria-hidden="true">
+                                  *
+                                </span>
+                              </FormLabel>
+                              <FormDescription className="text-[11px] text-zinc-400">
+                                Identificador público da aplicação (apenas Sandbox).
+                              </FormDescription>
+                              <FormControl>
+                                <Input
+                                  placeholder="ex: 12345678-abcd-1234-ef00-123456789abc"
+                                  spellCheck={false}
+                                  autoComplete="off"
+                                  className="bg-[#181820] border-zinc-700/80 font-mono text-white placeholder:text-zinc-600 focus-visible:ring-orange-500"
+                                  required
+                                  {...field}
+                                />
+                              </FormControl>
+                              <FormMessage className="text-xs text-red-400" />
+                            </FormItem>
+                          )}
+                        />
+                      )}
 
                       <FormField
                         control={configForm.control}
@@ -465,8 +505,11 @@ export default function SantanderView() {
                               </span>
                             </FormLabel>
                             <FormDescription className="text-[11px] text-zinc-400">
-                              Código de beneficiário de cobrança cadastrado na agência Santander da
-                              MHMIXX.
+                              Código de beneficiário de cobrança da MHMIXX
+                              {isProd
+                                ? ' (convênio de produção: 006261558, editável pelo administrador)'
+                                : ''}
+                              .
                             </FormDescription>
                             <FormControl>
                               <Input
@@ -532,14 +575,16 @@ export default function SantanderView() {
                           type="button"
                           variant="outline"
                           onClick={handleTestConnection}
-                          disabled={testingConnection || !configForm.watch('client_id')}
+                          disabled={
+                            testingConnection || (!isProd && !configForm.watch('client_id'))
+                          }
                           className="w-full sm:w-auto border-zinc-800 text-zinc-300 hover:text-white hover:bg-zinc-800 text-xs gap-2"
                         >
                           <Wifi
                             className={`h-3.5 w-3.5 ${testingConnection ? 'animate-spin text-orange-500' : ''}`}
                             aria-hidden="true"
                           />
-                          <span>Testar Conexão Sandbox</span>
+                          <span>Testar Conexão {envLabel}</span>
                         </Button>
 
                         <Button
@@ -685,8 +730,10 @@ export default function SantanderView() {
                   <div className="flex items-start gap-2">
                     <Lock className="h-4 w-4 text-emerald-400 shrink-0 mt-0.5" aria-hidden="true" />
                     <span>
-                      <strong>Client Secret protegido:</strong> Armazenado exclusivamente no cofre
-                      do backend Skip Cloud, nunca trafega no frontend.
+                      <strong>Client Secret protegido:</strong>{' '}
+                      {isProd
+                        ? 'Gerenciado pelo Cloudflare Worker (SANTANDER_PROD_CLIENT_SECRET), nunca trafega no frontend.'
+                        : 'Armazenado exclusivamente no cofre do backend Skip Cloud, nunca trafega no frontend.'}
                     </span>
                   </div>
                   <div className="flex items-start gap-2">
@@ -717,6 +764,19 @@ export default function SantanderView() {
                 </CardHeader>
                 <CardContent className="space-y-2 text-xs">
                   <div className="flex justify-between py-1 border-b border-zinc-800/80">
+                    <span className="text-zinc-500">Ambiente:</span>
+                    <Badge
+                      variant="outline"
+                      className={
+                        isProd
+                          ? 'text-[10px] uppercase font-mono border-red-700 text-red-400 bg-red-950/20'
+                          : 'text-[10px] uppercase font-mono border-orange-700 text-orange-400 bg-orange-950/20'
+                      }
+                    >
+                      {envLabel}
+                    </Badge>
+                  </div>
+                  <div className="flex justify-between py-1 border-b border-zinc-800/80">
                     <span className="text-zinc-500">Último status:</span>
                     <Badge variant="outline" className="text-[10px] uppercase font-mono">
                       {status?.config?.last_connection_status || 'never_tested'}
@@ -725,13 +785,18 @@ export default function SantanderView() {
                   <div className="flex justify-between py-1 border-b border-zinc-800/80">
                     <span className="text-zinc-500">Data do teste:</span>
                     <span className="text-zinc-300 font-mono text-[11px]">
-                      {status?.config?.last_connection_at
-                        ? new Date(status.config.last_connection_at).toLocaleString('pt-BR')
-                        : '—'}
+                      {formatDateTime(status?.config?.last_connection_at)}
                     </span>
                   </div>
                   <p className="text-[11px] text-zinc-400 pt-1">
                     {status?.config?.last_connection_message || 'Nenhum teste registrado.'}
+                  </p>
+                  <p className="text-[11px] text-zinc-500 pt-1">
+                    Consulta de boletos {isProd ? 'reais' : 'de teste'} — convênio{' '}
+                    <span className="font-mono text-zinc-400">
+                      {configForm.watch('beneficiary_code') || '—'}
+                    </span>
+                    .
                   </p>
                 </CardContent>
               </Card>
@@ -763,22 +828,32 @@ export default function SantanderView() {
                 <div className="flex items-center justify-between">
                   <span className="text-zinc-400">Client ID configurado:</span>
                   <span className="font-mono text-zinc-200">
-                    {configForm.watch('client_id') || 'Não configurado'}
+                    {isProd
+                      ? 'Gerenciado pelo Cloudflare Worker'
+                      : configForm.watch('client_id') || 'Não configurado'}
                   </span>
                 </div>
                 <div className="flex items-center justify-between">
-                  <span className="text-zinc-400">Client Secret no cofre backend:</span>
+                  <span className="text-zinc-400">
+                    {isProd
+                      ? 'Client Secret no Cloudflare Worker:'
+                      : 'Client Secret no cofre backend:'}
+                  </span>
                   <Badge
                     variant="outline"
                     className={
-                      status?.backend_secrets.client_secret_present
-                        ? 'border-emerald-700 text-emerald-400 bg-emerald-950/20 text-[10px]'
-                        : 'border-amber-700 text-amber-400 bg-amber-950/20 text-[10px]'
+                      isProd
+                        ? 'border-sky-700 text-sky-400 bg-sky-950/20 text-[10px]'
+                        : status?.backend_secrets.client_secret_present
+                          ? 'border-emerald-700 text-emerald-400 bg-emerald-950/20 text-[10px]'
+                          : 'border-amber-700 text-amber-400 bg-amber-950/20 text-[10px]'
                     }
                   >
-                    {status?.backend_secrets.client_secret_present
-                      ? 'Configurado no cofre'
-                      : 'Pendente de configuração'}
+                    {isProd
+                      ? 'SANTANDER_PROD_CLIENT_SECRET (Worker)'
+                      : status?.backend_secrets.client_secret_present
+                        ? 'Configurado no cofre'
+                        : 'Pendente de configuração'}
                   </Badge>
                 </div>
                 <div className="flex items-center justify-between">
@@ -795,10 +870,10 @@ export default function SantanderView() {
                   </Badge>
                 </div>
                 <div className="flex items-center justify-between">
-                  <span className="text-zinc-400">Token em cache:</span>
+                  <span className="text-zinc-400">Token em cache ({envLabel}):</span>
                   <span className="text-zinc-300">
                     {status?.config?.has_valid_token
-                      ? `Ativo (expira em ${new Date(status.config.token_expires_at!).toLocaleTimeString('pt-BR')})`
+                      ? `Ativo (expira em ${status.config.token_expires_at ? formatDateTime(status.config.token_expires_at) : '—'})`
                       : 'Sem token válido no momento'}
                   </span>
                 </div>
@@ -808,7 +883,7 @@ export default function SantanderView() {
                 <Button
                   type="button"
                   onClick={handleRequestToken}
-                  disabled={requestingToken || !configForm.watch('client_id')}
+                  disabled={requestingToken || (!isProd && !configForm.watch('client_id'))}
                   className="bg-orange-600 hover:bg-orange-500 text-white text-xs font-medium px-5 gap-2 shadow-[0_0_15px_rgba(234,88,12,0.3)]"
                 >
                   {requestingToken ? (
@@ -914,8 +989,7 @@ export default function SantanderView() {
             <CardHeader>
               <CardTitle className="text-base font-semibold text-white flex items-center gap-2">
                 <Search className="h-4 w-4 text-orange-500" aria-hidden="true" />
-                Consulta Individual de Boleto (
-                {environment === 'production' ? 'Produção' : 'Sandbox'})
+                Consulta Individual de Boleto ({envLabel})
               </CardTitle>
               <CardDescription className="text-xs text-zinc-400">
                 Realiza requisição GET em{' '}
@@ -972,7 +1046,7 @@ export default function SantanderView() {
                         </FormLabel>
                         <FormControl>
                           <Input
-                            placeholder="ex: 0000000000001"
+                            placeholder="ex: 000000002533 0"
                             inputMode="numeric"
                             autoComplete="off"
                             className="bg-[#181820] border-zinc-700/80 font-mono text-white placeholder:text-zinc-600 focus-visible:ring-orange-500"
@@ -1028,7 +1102,7 @@ export default function SantanderView() {
                         </Badge>
                       )}
                       <span className="text-xs font-medium text-white">
-                        Dados do Boleto (Santander Sandbox, via gateway mTLS)
+                        Dados do Boleto (Santander {envLabel}, via gateway mTLS)
                       </span>
                     </div>
 

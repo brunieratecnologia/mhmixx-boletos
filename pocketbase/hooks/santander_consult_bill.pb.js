@@ -128,9 +128,7 @@ routerAdd('POST', '/backend/v1/santander/consult-bill', (e) => {
     )
   }
 
-  const gatewayToken =
-    $os.getenv('SANTANDER_GATEWAY_TOKEN') ||
-    ($secrets.has('SANTANDER_GATEWAY_TOKEN') ? $secrets.get('SANTANDER_GATEWAY_TOKEN') : '')
+  const gatewayToken = $os.getenv('SANTANDER_GATEWAY_TOKEN') || ''
   if (!gatewayToken) {
     throw new BadRequestError(
       'Token do gateway não configurado (secret SANTANDER_GATEWAY_TOKEN). Configure no cofre Skip.',

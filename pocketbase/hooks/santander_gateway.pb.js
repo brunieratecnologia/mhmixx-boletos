@@ -48,9 +48,7 @@ routerAdd('POST', '/backend/v1/santander/gateway-test', (e) => {
   } catch (_) {}
 
   const gatewayUrl = config ? (config.getString('gateway_url') || '').trim() : ''
-  const gatewayToken =
-    $os.getenv('SANTANDER_GATEWAY_TOKEN') ||
-    ($secrets.has('SANTANDER_GATEWAY_TOKEN') ? $secrets.get('SANTANDER_GATEWAY_TOKEN') : '')
+  const gatewayToken = $os.getenv('SANTANDER_GATEWAY_TOKEN') || ''
 
   if (!gatewayUrl) {
     return e.json(400, {

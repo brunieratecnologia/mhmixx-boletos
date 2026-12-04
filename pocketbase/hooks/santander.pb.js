@@ -9,62 +9,9 @@
 // /auth/token/auth/token (HTTP 404).
 // Rotas do Worker: Sandbox POST /auth/token + GET /bills;
 // Produção POST /production/auth/token + GET /production/bills.
-// NOTA: PocketBase JSVM executa callbacks em pools isoladas — lógica inline.
-
-// ---------- Helpers compartilhados ----------
-
-/** Normaliza a URL do gateway: remove espaços e qualquer sufixo de rota
- * (/auth/token, /production/auth/token, /bills, /production/bills) e a barra final. */
-function normalizeGatewayUrl(raw) {
-  let url = String(raw || '').trim()
-  if (!url) return ''
-  url = url.replace(/\/+$/, '')
-  url = url.replace(/\/(production\/)?(auth\/token|bills)$/i, '')
-  return url
-}
-
-/** Monta a URL completa da rota do Worker conforme o ambiente. */
-function gatewayRoute(config, environment, route) {
-  const base = normalizeGatewayUrl(config.getString('gateway_url'))
-  const suffix = environment === 'production' ? '/production' : ''
-  return base + suffix + route // route = '/auth/token' ou '/bills'
-}
-
-/** Credenciais Skip (apenas Sandbox: em Produção vivem no Worker). */
-function hasSecret(name) {
-  try {
-    return !!($os.getenv(name) || $secrets.has(name))
-  } catch (_) {
-    return !!$os.getenv(name)
-  }
-}
-
-function loadConfig(e, environment) {
-  try {
-    return e.app.findFirstRecordByFilter('santander_configs', "environment = '" + environment + "'")
-  } catch (_) {
-    return null
-  }
-}
-
-function logOperation(e, auth, fields) {
-  try {
-    const col = e.app.findCollectionByNameOrId('integration_logs')
-    const log = new Record(col)
-    log.set('service', 'santander')
-    log.set('environment', fields.environment)
-    log.set('operation', fields.operation)
-    log.set('status', fields.status)
-    log.set('http_status', fields.http_status || 0)
-    log.set('duration_ms', fields.duration_ms || 0)
-    log.set('summary', fields.summary || '')
-    log.set('user_email', (auth && auth.email) || 'admin')
-    log.set('details', JSON.stringify(fields.details || {}))
-    e.app.save(log)
-  } catch (err) {
-    console.error('Erro ao gravar log de integração:', err)
-  }
-}
+// IMPORTANTE: o JSVM do PocketBase executa callbacks em pools isoladas —
+// toda a lógica vive INLINE dentro do corpo de cada callback (sem helpers
+// top-level), conforme exigido pela plataforma.
 
 // ---------- 1. GET /backend/v1/santander/status ----------
 
@@ -79,10 +26,25 @@ routerAdd('GET', '/backend/v1/santander/status', (e) => {
   const isProd = environment === 'production'
   const envLabel = isProd ? 'Produção' : 'Sandbox'
 
-  const config = loadConfig(e, environment)
+  let config = null
+  try {
+    config = e.app.findFirstRecordByFilter(
+      'santander_configs',
+      "environment = '" + environment + "'",
+    )
+  } catch (_) {
+    config = null
+  }
+
+  const hasSecret = (name) => {
+    try {
+      return !!$os.getenv(name)
+    } catch (_) {
+      return false
+    }
+  }
 
   const secretsConfigured = {
-    // Em produção as credenciais bancárias estão no Worker — nunca no Skip
     client_secret_present: !isProd && hasSecret('SANTANDER_CLIENT_SECRET'),
     certificate_present:
       !isProd && (hasSecret('SANTANDER_CERT_PEM') || hasSecret('SANTANDER_CERT_PFX')),
@@ -150,6 +112,7 @@ routerAdd('GET', '/backend/v1/santander/status', (e) => {
       ? hasGatewayUrl
       : !!(config && (config.getString('client_id') || '').trim()),
     backend_secrets: secretsConfigured,
+    last_gateway_test: lastGatewayTest,
     mtls_spike: {
       supported_by_runtime: false,
       reason:
@@ -178,11 +141,29 @@ routerAdd('POST', '/backend/v1/santander/save-config', (e) => {
   const gatewayUrl =
     data.gateway_url === undefined ? undefined : String(data.gateway_url || '').trim()
 
+  // Normaliza a URL: remove sufixos de rota (/auth/token, /bills, com /production)
+  // e barra final — evita caminhos duplicados (HTTP 404).
+  const normalizeGatewayUrl = (raw) => {
+    let url = String(raw || '').trim()
+    if (!url) return ''
+    url = url.replace(/\/+$/, '')
+    url = url.replace(/\/(production\/)?(auth\/token|bills)$/i, '')
+    return url
+  }
+
   if (gatewayUrl && !/^https:\/\/\S+$/i.test(normalizeGatewayUrl(gatewayUrl))) {
     throw new BadRequestError('A URL do gateway deve começar com https://')
   }
 
-  let config = loadConfig(e, environment)
+  let config = null
+  try {
+    config = e.app.findFirstRecordByFilter(
+      'santander_configs',
+      "environment = '" + environment + "'",
+    )
+  } catch (_) {
+    config = null
+  }
   if (!config) {
     const col = e.app.findCollectionByNameOrId('santander_configs')
     config = new Record(col)
@@ -207,18 +188,29 @@ routerAdd('POST', '/backend/v1/santander/save-config', (e) => {
   if (gatewayUrl !== undefined) config.set('gateway_url', normalizeGatewayUrl(gatewayUrl))
   e.app.save(config)
 
-  logOperation(e, auth, {
-    environment: environment,
-    operation: 'save_config',
-    status: 'success',
-    http_status: 200,
-    summary: 'Configurações Santander ' + envLabel + ' atualizadas',
-    details: {
-      beneficiary_code: config.getString('beneficiary_code'),
-      gateway_url_configured: !!(config.getString('gateway_url') || '').trim(),
-      client_id_managed_by_worker: isProd,
-    },
-  })
+  try {
+    const col = e.app.findCollectionByNameOrId('integration_logs')
+    const log = new Record(col)
+    log.set('service', 'santander')
+    log.set('environment', environment)
+    log.set('operation', 'save_config')
+    log.set('status', 'success')
+    log.set('http_status', 200)
+    log.set('duration_ms', 0)
+    log.set('summary', 'Configurações Santander ' + envLabel + ' atualizadas')
+    log.set('user_email', (auth && auth.email) || 'admin')
+    log.set(
+      'details',
+      JSON.stringify({
+        beneficiary_code: config.getString('beneficiary_code'),
+        gateway_url_configured: !!(config.getString('gateway_url') || '').trim(),
+        client_id_managed_by_worker: isProd,
+      }),
+    )
+    e.app.save(log)
+  } catch (err) {
+    console.error('Erro ao gravar log de integração:', err)
+  }
 
   return e.json(200, {
     success: true,
@@ -252,17 +244,35 @@ routerAdd('POST', '/backend/v1/santander/token', (e) => {
   const isProd = environment === 'production'
   const envLabel = isProd ? 'Produção' : 'Sandbox'
 
-  const config = loadConfig(e, environment)
+  let config = null
+  try {
+    config = e.app.findFirstRecordByFilter(
+      'santander_configs',
+      "environment = '" + environment + "'",
+    )
+  } catch (_) {
+    config = null
+  }
   if (!config) {
     throw new BadRequestError('Configuração Santander ' + envLabel + ' não encontrada.')
   }
 
+  // Normaliza a URL: remove sufixos de rota e barra final (evita 404).
+  const normalizeGatewayUrl = (raw) => {
+    let url = String(raw || '').trim()
+    if (!url) return ''
+    url = url.replace(/\/+$/, '')
+    url = url.replace(/\/(production\/)?(auth\/token|bills)$/i, '')
+    return url
+  }
+  const gatewayBase = normalizeGatewayUrl(config.getString('gateway_url'))
+  const gatewayRoute = gatewayBase + (isProd ? '/production' : '') + '/auth/token'
+
   if (isProd) {
     // Produção: autenticação SEMPRE via gateway (credenciais no Worker)
-    const gwUrl = gatewayRoute(config, environment, '/auth/token')
     try {
       const res = $http.send({
-        url: gwUrl,
+        url: gatewayRoute,
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -286,17 +296,30 @@ routerAdd('POST', '/backend/v1/santander/token', (e) => {
           : 'Falha ao obter token ' + envLabel + ' via gateway.',
       )
       e.app.save(config)
-      logOperation(e, auth, {
-        environment: environment,
-        operation: 'token',
-        status: ok ? 'success' : 'error',
-        http_status: res.statusCode,
-        duration_ms: duration,
-        summary: ok
-          ? 'Token de produção obtido via Cloudflare Worker'
-          : 'Falha HTTP ' + res.statusCode + ' ao obter token de produção',
-        details: { gateway_url: gwUrl, error_stage: body.error_stage || null },
-      })
+      try {
+        const col = e.app.findCollectionByNameOrId('integration_logs')
+        const log = new Record(col)
+        log.set('service', 'santander')
+        log.set('environment', environment)
+        log.set('operation', 'token')
+        log.set('status', ok ? 'success' : 'error')
+        log.set('http_status', res.statusCode)
+        log.set('duration_ms', duration)
+        log.set(
+          'summary',
+          ok
+            ? 'Token de produção obtido via Cloudflare Worker'
+            : 'Falha HTTP ' + res.statusCode + ' ao obter token de produção',
+        )
+        log.set('user_email', (auth && auth.email) || 'admin')
+        log.set(
+          'details',
+          JSON.stringify({ gateway_url: gatewayRoute, error_stage: body.error_stage || null }),
+        )
+        e.app.save(log)
+      } catch (err) {
+        console.error('Erro ao gravar log de integração:', err)
+      }
       return e.json(ok ? 200 : 502, {
         success: ok,
         message: ok
@@ -306,25 +329,32 @@ routerAdd('POST', '/backend/v1/santander/token', (e) => {
         expires_in: body.expires_in || null,
         http_status: res.statusCode,
         duration_ms: duration,
-        endpoint: gwUrl,
+        endpoint: gatewayRoute,
       })
     } catch (err) {
       const duration = Date.now() - started
-      logOperation(e, auth, {
-        environment: environment,
-        operation: 'token',
-        status: 'error',
-        http_status: 0,
-        duration_ms: duration,
-        summary: 'Erro de rede ao chamar o gateway (' + envLabel + '): ' + err,
-        details: { gateway_url: gwUrl },
-      })
+      try {
+        const col = e.app.findCollectionByNameOrId('integration_logs')
+        const log = new Record(col)
+        log.set('service', 'santander')
+        log.set('environment', environment)
+        log.set('operation', 'token')
+        log.set('status', 'error')
+        log.set('http_status', 0)
+        log.set('duration_ms', duration)
+        log.set('summary', 'Erro de rede ao chamar o gateway (' + envLabel + '): ' + err)
+        log.set('user_email', (auth && auth.email) || 'admin')
+        log.set('details', JSON.stringify({ gateway_url: gatewayRoute }))
+        e.app.save(log)
+      } catch (err2) {
+        console.error('Erro ao gravar log de integração:', err2)
+      }
       return e.json(502, {
         success: false,
         message: 'Erro de rede ao chamar o gateway.',
         http_status: 0,
         duration_ms: duration,
-        endpoint: gwUrl,
+        endpoint: gatewayRoute,
       })
     }
   }
@@ -366,17 +396,27 @@ routerAdd('POST', '/backend/v1/santander/token', (e) => {
       ok ? 'Token Sandbox obtido.' : 'Falha ao obter token Sandbox.',
     )
     e.app.save(config)
-    logOperation(e, auth, {
-      environment: environment,
-      operation: 'token',
-      status: ok ? 'success' : 'error',
-      http_status: res.statusCode,
-      duration_ms: duration,
-      summary: ok
-        ? 'Token do Sandbox obtido diretamente'
-        : 'Falha HTTP ' + res.statusCode + ' ao obter token Sandbox',
-      details: { flow: 'direct-sandbox' },
-    })
+    try {
+      const col = e.app.findCollectionByNameOrId('integration_logs')
+      const log = new Record(col)
+      log.set('service', 'santander')
+      log.set('environment', environment)
+      log.set('operation', 'token')
+      log.set('status', ok ? 'success' : 'error')
+      log.set('http_status', res.statusCode)
+      log.set('duration_ms', duration)
+      log.set(
+        'summary',
+        ok
+          ? 'Token do Sandbox obtido diretamente'
+          : 'Falha HTTP ' + res.statusCode + ' ao obter token Sandbox',
+      )
+      log.set('user_email', (auth && auth.email) || 'admin')
+      log.set('details', JSON.stringify({ flow: 'direct-sandbox' }))
+      e.app.save(log)
+    } catch (err) {
+      console.error('Erro ao gravar log de integração:', err)
+    }
     return e.json(ok ? 200 : 502, {
       success: ok,
       message: ok ? 'Token do Sandbox obtido.' : 'Falha ao obter token do Sandbox.',
@@ -388,15 +428,22 @@ routerAdd('POST', '/backend/v1/santander/token', (e) => {
     })
   } catch (err) {
     const duration = Date.now() - started
-    logOperation(e, auth, {
-      environment: environment,
-      operation: 'token',
-      status: 'error',
-      http_status: 0,
-      duration_ms: duration,
-      summary: 'Erro de rede no token direto do Sandbox: ' + err,
-      details: {},
-    })
+    try {
+      const col = e.app.findCollectionByNameOrId('integration_logs')
+      const log = new Record(col)
+      log.set('service', 'santander')
+      log.set('environment', environment)
+      log.set('operation', 'token')
+      log.set('status', 'error')
+      log.set('http_status', 0)
+      log.set('duration_ms', duration)
+      log.set('summary', 'Erro de rede no token direto do Sandbox: ' + err)
+      log.set('user_email', (auth && auth.email) || 'admin')
+      log.set('details', JSON.stringify({}))
+      e.app.save(log)
+    } catch (err2) {
+      console.error('Erro ao gravar log de integração:', err2)
+    }
     return e.json(502, {
       success: false,
       message: 'Erro de rede ao obter token do Sandbox.',
@@ -421,19 +468,35 @@ routerAdd('POST', '/backend/v1/santander/test-connection', (e) => {
   const isProd = environment === 'production'
   const envLabel = isProd ? 'Produção' : 'Sandbox'
 
-  const config = loadConfig(e, environment)
+  let config = null
+  try {
+    config = e.app.findFirstRecordByFilter(
+      'santander_configs',
+      "environment = '" + environment + "'",
+    )
+  } catch (_) {
+    config = null
+  }
   if (!config) {
     throw new BadRequestError('Configuração Santander ' + envLabel + ' não encontrada.')
   }
 
-  const host = 'trust-open.api.santander.com.br'
-  const gwUrl = gatewayRoute(config, environment, '/auth/token')
+  // Normaliza a URL: remove sufixos de rota e barra final (evita 404).
+  const normalizeGatewayUrl = (raw) => {
+    let url = String(raw || '').trim()
+    if (!url) return ''
+    url = url.replace(/\/+$/, '')
+    url = url.replace(/\/(production\/)?(auth\/token|bills)$/i, '')
+    return url
+  }
+  const gatewayBase = normalizeGatewayUrl(config.getString('gateway_url'))
+  const gatewayRoute = gatewayBase + (isProd ? '/production' : '') + '/auth/token'
 
   if (isProd) {
     // Produção: teste = autenticação na rota /production/auth/token do Worker
     try {
       const res = $http.send({
-        url: gwUrl,
+        url: gatewayRoute,
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -457,22 +520,32 @@ routerAdd('POST', '/backend/v1/santander/test-connection', (e) => {
       )
       if (body.expires_at) config.set('token_expires_at', body.expires_at)
       e.app.save(config)
-      logOperation(e, auth, {
-        environment: environment,
-        operation: 'test_connection',
-        status: ok ? 'success' : 'error',
-        http_status: res.statusCode,
-        duration_ms: duration,
-        summary: ok
-          ? 'Teste de conexão Produção OK via gateway'
-          : 'Teste de conexão Produção falhou (HTTP ' + res.statusCode + ')',
-        details: { gateway_url: gwUrl },
-      })
+      try {
+        const col = e.app.findCollectionByNameOrId('integration_logs')
+        const log = new Record(col)
+        log.set('service', 'santander')
+        log.set('environment', environment)
+        log.set('operation', 'test_connection')
+        log.set('status', ok ? 'success' : 'error')
+        log.set('http_status', res.statusCode)
+        log.set('duration_ms', duration)
+        log.set(
+          'summary',
+          ok
+            ? 'Teste de conexão Produção OK via gateway'
+            : 'Teste de conexão Produção falhou (HTTP ' + res.statusCode + ')',
+        )
+        log.set('user_email', (auth && auth.email) || 'admin')
+        log.set('details', JSON.stringify({ gateway_url: gatewayRoute }))
+        e.app.save(log)
+      } catch (err) {
+        console.error('Erro ao gravar log de integração:', err)
+      }
       return e.json(200, {
         success: ok,
         reachable: res.statusCode > 0,
         http_status: res.statusCode,
-        host: host,
+        host: 'trust-open.api.santander.com.br',
         duration_ms: duration,
         client_secret_configured: true, // gerenciado pelo Worker
         message: ok
@@ -481,20 +554,27 @@ routerAdd('POST', '/backend/v1/santander/test-connection', (e) => {
       })
     } catch (err) {
       const duration = Date.now() - started
-      logOperation(e, auth, {
-        environment: environment,
-        operation: 'test_connection',
-        status: 'error',
-        http_status: 0,
-        duration_ms: duration,
-        summary: 'Erro de rede no teste Produção: ' + err,
-        details: { gateway_url: gwUrl },
-      })
+      try {
+        const col = e.app.findCollectionByNameOrId('integration_logs')
+        const log = new Record(col)
+        log.set('service', 'santander')
+        log.set('environment', environment)
+        log.set('operation', 'test_connection')
+        log.set('status', 'error')
+        log.set('http_status', 0)
+        log.set('duration_ms', duration)
+        log.set('summary', 'Erro de rede no teste Produção: ' + err)
+        log.set('user_email', (auth && auth.email) || 'admin')
+        log.set('details', JSON.stringify({ gateway_url: gatewayRoute }))
+        e.app.save(log)
+      } catch (err2) {
+        console.error('Erro ao gravar log de integração:', err2)
+      }
       return e.json(200, {
         success: false,
         reachable: false,
         http_status: 0,
-        host: host,
+        host: 'trust-open.api.santander.com.br',
         duration_ms: duration,
         client_secret_configured: true,
         message: 'Erro de rede ao chamar o gateway de Produção.',
@@ -533,17 +613,27 @@ routerAdd('POST', '/backend/v1/santander/test-connection', (e) => {
       ok ? 'Conexão Sandbox OK.' : 'Falha HTTP ' + res.statusCode + ' no teste Sandbox.',
     )
     e.app.save(config)
-    logOperation(e, auth, {
-      environment: environment,
-      operation: 'test_connection',
-      status: ok ? 'success' : 'error',
-      http_status: res.statusCode,
-      duration_ms: duration,
-      summary: ok
-        ? 'Teste de conexão Sandbox OK'
-        : 'Teste de conexão Sandbox falhou (HTTP ' + res.statusCode + ')',
-      details: { flow: 'direct-sandbox' },
-    })
+    try {
+      const col = e.app.findCollectionByNameOrId('integration_logs')
+      const log = new Record(col)
+      log.set('service', 'santander')
+      log.set('environment', environment)
+      log.set('operation', 'test_connection')
+      log.set('status', ok ? 'success' : 'error')
+      log.set('http_status', res.statusCode)
+      log.set('duration_ms', duration)
+      log.set(
+        'summary',
+        ok
+          ? 'Teste de conexão Sandbox OK'
+          : 'Teste de conexão Sandbox falhou (HTTP ' + res.statusCode + ')',
+      )
+      log.set('user_email', (auth && auth.email) || 'admin')
+      log.set('details', JSON.stringify({ flow: 'direct-sandbox' }))
+      e.app.save(log)
+    } catch (err) {
+      console.error('Erro ao gravar log de integração:', err)
+    }
     return e.json(200, {
       success: ok,
       reachable: true,
@@ -557,15 +647,22 @@ routerAdd('POST', '/backend/v1/santander/test-connection', (e) => {
     })
   } catch (err) {
     const duration = Date.now() - started
-    logOperation(e, auth, {
-      environment: environment,
-      operation: 'test-connection',
-      status: 'error',
-      http_status: 0,
-      duration_ms: duration,
-      summary: 'Erro de rede no teste Sandbox: ' + err,
-      details: {},
-    })
+    try {
+      const col = e.app.findCollectionByNameOrId('integration_logs')
+      const log = new Record(col)
+      log.set('service', 'santander')
+      log.set('environment', environment)
+      log.set('operation', 'test_connection')
+      log.set('status', 'error')
+      log.set('http_status', 0)
+      log.set('duration_ms', duration)
+      log.set('summary', 'Erro de rede no teste Sandbox: ' + err)
+      log.set('user_email', (auth && auth.email) || 'admin')
+      log.set('details', JSON.stringify({}))
+      e.app.save(log)
+    } catch (err2) {
+      console.error('Erro ao gravar log de integração:', err2)
+    }
     return e.json(200, {
       success: false,
       reachable: false,
