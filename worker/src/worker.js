@@ -84,9 +84,14 @@ const PDF_DOWNLOAD_ALLOWED_HOSTS = [
   // Host de armazenamento Azure usado pelo Santander para os PDFs — validado a
   // partir do link REAL retornado em homologação ( MALIBU QUIOSQUE, 0000000024350).
   'santanderbillpdf.blob.core.windows.net',
+  // v0.0.22 — host de distribuição de PDF do Santander (link SAS), validado no
+  // teste REAL via PowerShell: HTTP 200 do Santander com link de 5 min em
+  // cft.santander.com.br (blocked_stage: initial, redirect_count: 0).
+  'cft.santander.com.br',
 ]
-// v0.0.21 — allowlist INTACTA (nenhum host novo liberado). Quando o download
-// cai fora dela, o diagnóstico sanitizado reporta o HOSTNAME exato bloqueado
+// v0.0.22 — cft.santander.com.br adicionado após diagnóstico real. Quando o
+// download cai fora da allowlist, o diagnóstico sanitizado reporta o HOSTNAME
+// exato bloqueado
 // (blocked_host), o estágio (blocked_stage: initial|redirect) e quantos
 // redirecionamentos precederam (redirect_count) — nunca a URL nem valores SAS.
 const PDF_DOWNLOAD_MAX_BYTES = 5 * 1024 * 1024 // 5 MB — limite conservador do boleto

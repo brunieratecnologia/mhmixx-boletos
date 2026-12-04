@@ -476,7 +476,7 @@ A resposta tem a mesma forma das outras rotas de consulta: `ok`, `http_status`, 
 
 ---
 
-## ETAPA 06 — Segunda via oficial em PDF (a partir da v0.0.18; arquivo real desde a v0.0.20)
+## ETAPA 06 — Segunda via oficial em PDF (a partir da v0.0.18; arquivo real desde a v0.0.20; allowlist com `cft.santander.com.br` desde a v0.0.22)
 
 Nova rota no Worker, espelhando a operação oficial `POST /bills/{bill_id}/bank_slips`:
 
@@ -511,9 +511,10 @@ validade de **CINCO MINUTOS** e não deve ser exposto ao cliente final. Por isso
    revalida assinatura/tamanho e entrega ao painel. O painel gera um `blob:` local —
    o link temporário do Santander nunca chega ao navegador.
 5. **Allowlist de hosts** (download e redirecionamentos): só hosts oficiais comprovados
-   — `*.santander.com.br` e o host de armazenamento Azure usado pelo Santander
-   (`blob.core.windows.net`, `blob.storage.azure.net` e subdomínios). `redirect: "manual"`
-   — o Worker nunca segue redirecionamento para host fora da lista.
+   — `*.santander.com.br` (incluindo `cft.santander.com.br`, host de distribuição do
+   link SAS validado no teste real de v0.0.22) e o host de armazenamento Azure usado
+   pelo Santander (`blob.core.windows.net`, `blob.storage.azure.net` e subdomínios).
+   `redirect: "manual"` — o Worker nunca segue redirecionamento para host fora da lista.
 6. **Diagnóstico sanitizado** em falhas (`download` na resposta): HTTP da solicitação
    do link, HTTP do download, Content-Type, host de origem/destino, presença (não
    valor) de parâmetros de autorização e código de erro do armazenamento. A URL

@@ -97,9 +97,9 @@ const billSchema = z.object({
 
 type BillFormValues = z.infer<typeof billSchema>
 
-/** Versão exibida nas telas (v0.0.21 — diagnóstico sanitizado do download do
- * PDF: hostname bloqueado pela allowlist, estágio do bloqueio e redirects). */
-const APP_VERSION = '0.0.21'
+/** Versão exibida nas telas (v0.0.22 — allowlist do PDF com cft.santander.com.br,
+ * host de distribuição do link SAS validado em teste real). */
+const APP_VERSION = '0.0.22'
 
 /** Valor monetário no formato brasileiro (ex.: 332.55 → "R$ 332,55"). */
 function formatBRL(value: string | number | null | undefined): string {
