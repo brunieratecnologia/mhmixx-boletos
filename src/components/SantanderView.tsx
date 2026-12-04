@@ -48,13 +48,30 @@ import {
   GatewayTestResponse,
   getSantanderToken,
   consultSantanderBill,
+  consultSantanderBillDetail,
   SantanderStatusResponse,
   TestConnectionResponse,
   TokenResponse,
   BillConsultResponse,
+  BillDetailResponse,
   SantanderEnvironment,
 } from '@/services/santander'
 import { toast } from 'sonner'
+
+/**
+ * CORREÇÃO 01 — Nosso Número oficial: string de 1 a 13 dígitos.
+ * Aceita o número completo com ou sem o separador de apresentação antes do
+ * dígito verificador (ex.: "000000002533-0" → "0000000025330"). Preserva zeros
+ * à esquerda e NUNCA converte para inteiro. É o valor efetivamente enviado ao
+ * Santander e exibido na tela ("Número enviado ao Santander").
+ */
+function normalizeSentBankNumber(raw: string): string {
+  const value = String(raw || '')
+    .trim()
+    .split('-')[0]
+    .replace(/\s+/g, '')
+  return value
+}
 
 const configSchema = z.object({
   // Em Produção o Client ID fica no Cloudflare Worker (SANTANDER_PROD_CLIENT_ID):
@@ -87,6 +104,9 @@ const billSchema = z.object({
 
 type BillFormValues = z.infer<typeof billSchema>
 
+/** Versão exibida nas telas (v0.0.13 — correções OpenAPI 3.0.3 oficial). */
+const APP_VERSION = '0.0.13'
+
 export default function SantanderView() {
   const [status, setStatus] = useState<SantanderStatusResponse | null>(null)
   const [loadingStatus, setLoadingStatus] = useState(true)
@@ -99,13 +119,16 @@ export default function SantanderView() {
   const [testingGateway, setTestingGateway] = useState(false)
   const [gatewayResult, setGatewayResult] = useState<GatewayTestResponse | null>(null)
 
-  const [requestingToken, setRequestingToken] = useState(false)
-  const [tokenResult, setTokenResult] = useState<TokenResponse | null>(null)
-
   // Consulta de boleto
   const [consultingBill, setConsultingBill] = useState(false)
   const [billResult, setBillResult] = useState<BillConsultResponse | null>(null)
   const [copiedJson, setCopiedJson] = useState(false)
+  // Consulta DETALHADA (CORREÇÃO 03): pagador + linha digitável + código de barras
+  const [consultingDetail, setConsultingDetail] = useState(false)
+  const [detailResult, setDetailResult] = useState<BillDetailResponse | null>(null)
+  const [detailQuery, setDetailQuery] = useState<{ bankNumberSent: string; billId: string } | null>(
+    null,
+  )
 
   // v0.0.12: Produção é o ambiente padrão para administradores autorizados;
   // Sandbox permanece disponível para testes futuros.
@@ -163,8 +186,9 @@ export default function SantanderView() {
     // Resultados anteriores pertencem ao outro ambiente: limpa ao trocar.
     setTestResult(null)
     setGatewayResult(null)
-    setTokenResult(null)
     setBillResult(null)
+    setDetailResult(null)
+    setDetailQuery(null)
   }, [environment])
 
   async function onSaveConfig(values: ConfigFormValues) {
@@ -243,25 +267,6 @@ export default function SantanderView() {
         }
       : null
 
-  async function handleRequestToken() {
-    setRequestingToken(true)
-    setTokenResult(null)
-    try {
-      const res = await getSantanderToken(environment)
-      setTokenResult(res)
-      if (res.success) {
-        toast.success(res.message || 'Access Token obtido!')
-      } else {
-        toast.error(res.message || 'Erro na obtenção do token.')
-      }
-      await loadStatus(environment)
-    } catch {
-      toast.error('Erro ao solicitar token Santander.')
-    } finally {
-      setRequestingToken(false)
-    }
-  }
-
   async function onConsultBill(values: BillFormValues) {
     setConsultingBill(true)
     setBillResult(null)
@@ -285,6 +290,39 @@ export default function SantanderView() {
       toast.error('Erro na chamada da consulta de boleto.')
     } finally {
       setConsultingBill(false)
+    }
+  }
+
+  /** CORREÇÃO 03 — consulta detalhada GET /bills/{bill_id}?tipoConsulta=bankslip. */
+  async function onConsultBillDetail(values: BillFormValues) {
+    setConsultingDetail(true)
+    setDetailResult(null)
+    setDetailQuery(null)
+    try {
+      const bankNumberSent = normalizeSentBankNumber(values.bank_number)
+      const beneficiary = (
+        values.beneficiary_code ||
+        configForm.getValues('beneficiary_code') ||
+        ''
+      ).trim()
+      const billId = `${beneficiary}.${bankNumberSent}`
+      const res = await consultSantanderBillDetail({
+        bank_number: values.bank_number,
+        beneficiary_code: beneficiary,
+        environment,
+        tipo_consulta: 'bankslip',
+      })
+      setDetailResult(res)
+      setDetailQuery({ bankNumberSent, billId })
+      if (res.success) {
+        toast.success('Consulta detalhada concluída no Santander ' + envLabel + '!')
+      } else {
+        toast.error(res.message || 'Consulta detalhada sem dados do título.')
+      }
+    } catch {
+      toast.error('Erro na chamada da consulta detalhada.')
+    } finally {
+      setConsultingDetail(false)
     }
   }
 
@@ -313,6 +351,12 @@ export default function SantanderView() {
               }
             >
               {environment === 'production' ? 'Produção' : 'Sandbox Oficial'}
+            </Badge>
+            <Badge
+              variant="outline"
+              className="bg-zinc-900/80 border-zinc-700 text-zinc-300 font-mono text-xs"
+            >
+              v{APP_VERSION}
             </Badge>
           </h1>
           <p className="text-xs text-zinc-400 mt-1">
@@ -571,27 +615,13 @@ export default function SantanderView() {
                           )}
                         </Button>
 
-                        <Button
-                          type="button"
-                          variant="outline"
-                          onClick={handleTestConnection}
-                          disabled={
-                            testingConnection || (!isProd && !configForm.watch('client_id'))
-                          }
-                          className="w-full sm:w-auto border-zinc-800 text-zinc-300 hover:text-white hover:bg-zinc-800 text-xs gap-2"
-                        >
-                          <Wifi
-                            className={`h-3.5 w-3.5 ${testingConnection ? 'animate-spin text-orange-500' : ''}`}
-                            aria-hidden="true"
-                          />
-                          <span>Testar Conexão {envLabel}</span>
-                        </Button>
-
+                        {/* CORREÇÃO 05: único botão de teste de conexão (o Worker obtém e
+                            renova o Access Token automaticamente; sem solicitação manual). */}
                         <Button
                           type="button"
                           variant="outline"
                           onClick={handleGatewayTest}
-                          disabled={testingGateway || !configForm.watch('gateway_url')}
+                          disabled={testingGateway}
                           className="w-full sm:w-auto border-zinc-800 text-zinc-300 hover:text-white hover:bg-zinc-800 text-xs gap-2"
                         >
                           {testingGateway ? (
@@ -1039,16 +1069,21 @@ export default function SantanderView() {
                     render={({ field }) => (
                       <FormItem>
                         <FormLabel className="text-xs text-zinc-300">
-                          Número do Boleto no Banco (bankNumber / Nosso Número){' '}
+                          Nosso Número (bankNumber){' '}
                           <span className="text-orange-500" aria-hidden="true">
                             *
                           </span>
                         </FormLabel>
+                        <FormDescription className="text-[11px] text-zinc-400">
+                          Aceita de 1 a 13 dígitos, com ou sem dígito verificador (ex.:
+                          0000000024350 ou 000000002533-0 → envia 0000000025330).
+                        </FormDescription>
                         <FormControl>
                           <Input
-                            placeholder="ex: 000000002533 0"
+                            placeholder="ex: 0000000024350"
                             inputMode="numeric"
                             autoComplete="off"
+                            spellCheck={false}
                             className="bg-[#181820] border-zinc-700/80 font-mono text-white placeholder:text-zinc-600 focus-visible:ring-orange-500"
                             required
                             {...field}
@@ -1059,23 +1094,48 @@ export default function SantanderView() {
                     )}
                   />
 
-                  <Button
-                    type="submit"
-                    disabled={consultingBill}
-                    className="bg-orange-600 hover:bg-orange-500 text-white text-xs font-medium px-5 gap-2 shadow-[0_0_15px_rgba(234,88,12,0.3)]"
-                  >
-                    {consultingBill ? (
-                      <>
-                        <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
-                        Consultando no Santander...
-                      </>
-                    ) : (
-                      <>
-                        <Search className="h-3.5 w-3.5" aria-hidden="true" />
-                        Consultar Boleto
-                      </>
-                    )}
-                  </Button>
+                  <div className="flex flex-wrap gap-3">
+                    <Button
+                      type="submit"
+                      disabled={consultingBill}
+                      className="bg-orange-600 hover:bg-orange-500 text-white text-xs font-medium px-5 gap-2 shadow-[0_0_15px_rgba(234,88,12,0.3)]"
+                    >
+                      {consultingBill ? (
+                        <>
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                          Consultando no Santander...
+                        </>
+                      ) : (
+                        <>
+                          <Search className="h-3.5 w-3.5" aria-hidden="true" />
+                          Consultar Boleto
+                        </>
+                      )}
+                    </Button>
+
+                    {/* CORREÇÃO 03 — consulta DETALHADA (tipoConsulta=bankslip):
+                        pagador, linha digitável e código de barras. */}
+                    <Button
+                      type="button"
+                      disabled={consultingDetail}
+                      onClick={() => {
+                        billForm.handleSubmit(onConsultBillDetail)()
+                      }}
+                      className="bg-zinc-800 hover:bg-zinc-700 text-white text-xs font-medium px-5 gap-2 border border-zinc-700"
+                    >
+                      {consultingDetail ? (
+                        <>
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                          Consultando detalhes...
+                        </>
+                      ) : (
+                        <>
+                          <Info className="h-3.5 w-3.5" aria-hidden="true" />
+                          Consulta Detalhada
+                        </>
+                      )}
+                    </Button>
+                  </div>
                 </form>
               </Form>
 
@@ -1100,6 +1160,11 @@ export default function SantanderView() {
                         <Badge className="bg-red-950/40 border border-red-500/40 text-red-300 font-mono text-[10px]">
                           Ativo e vencido
                         </Badge>
+                      )}
+                      {billResult.query?.bank_number_sent && (
+                        <span className="text-[11px] text-zinc-500 font-mono">
+                          Número enviado ao Santander: {billResult.query.bank_number_sent}
+                        </span>
                       )}
                       <span className="text-xs font-medium text-white">
                         Dados do Boleto (Santander {envLabel}, via gateway mTLS)
@@ -1129,18 +1194,27 @@ export default function SantanderView() {
 
                   {billResult.success && billResult.bill ? (
                     <dl className="grid grid-cols-1 sm:grid-cols-2 gap-x-6 gap-y-2 p-3 rounded-lg bg-[#0d0d12] border border-zinc-800 text-xs">
-                      <BillField label="Nome do pagador" value={billResult.bill.payer_name} />
                       <BillField
-                        label="CPF/CNPJ do pagador"
-                        value={
-                          billResult.bill.payer_document
-                            ? `${billResult.bill.payer_document_kind || 'Documento'}: ${billResult.bill.payer_document}`
-                            : null
-                        }
+                        label="Nosso Número (enviado ao Santander)"
+                        value={billResult.bill.bank_number}
                       />
-                      <BillField label="Nosso Número" value={billResult.bill.bank_number} />
-                      <BillField label="Seu Número" value={billResult.bill.your_number} />
+                      <BillField
+                        label="Seu Número (clientNumber)"
+                        value={billResult.bill.client_number}
+                      />
                       <BillField label="Bill ID" value={billResult.bill.bill_id} />
+                      <BillField
+                        label="Documento do beneficiário"
+                        value={billResult.bill.document_number_beneficiary}
+                      />
+                      <BillField
+                        label="Convênio (beneficiaryCode)"
+                        value={billResult.bill.beneficiary_code}
+                      />
+                      <BillField
+                        label="Controle do participante"
+                        value={billResult.bill.participant_code}
+                      />
                       <BillField label="Data de emissão" value={billResult.bill.issue_date} />
                       <BillField label="Vencimento" value={billResult.bill.due_date} />
                       <BillField label="Valor nominal" value={billResult.bill.nominal_value} />
@@ -1154,24 +1228,21 @@ export default function SantanderView() {
                             : null
                         }
                       />
+                      <BillField label="Valor pago" value={billResult.bill.paid_value} />
                       <BillField
-                        label="Data de pagamento"
-                        value={
-                          billResult.bill.paid_date ||
-                          (billResult.bill.paid_value
-                            ? `Valor pago: ${billResult.bill.paid_value}`
-                            : null)
-                        }
+                        label="Juros (interestValue)"
+                        value={billResult.bill.interest_value}
+                      />
+                      <BillField
+                        label="Desconto (discountValue)"
+                        value={billResult.bill.discount_value}
+                      />
+                      <BillField
+                        label="Abatimento (deductionValue)"
+                        value={billResult.bill.deduction_value}
                       />
                       {billResult.bill.return_code && (
-                        <BillField
-                          label="Código de retorno"
-                          value={
-                            billResult.bill.return_message
-                              ? `${billResult.bill.return_code} — ${billResult.bill.return_message}`
-                              : billResult.bill.return_code
-                          }
-                        />
+                        <BillField label="Código de retorno" value={billResult.bill.return_code} />
                       )}
                     </dl>
                   ) : (
@@ -1195,6 +1266,115 @@ export default function SantanderView() {
                       {JSON.stringify(billResult, null, 2)}
                     </pre>
                   </div>
+                </div>
+              )}
+
+              {/* CORREÇÃO 03/04 — consulta detalhada + diagnóstico do JSON sanitizado */}
+              {detailResult && (
+                <div className="mt-6 pt-4 border-t border-zinc-800 space-y-3">
+                  <div className="flex items-center justify-between">
+                    <div className="flex items-center gap-2">
+                      <Badge
+                        variant="outline"
+                        className={`text-[10px] font-mono ${
+                          detailResult.success
+                            ? 'border-emerald-600 text-emerald-400 bg-emerald-950/20'
+                            : 'border-amber-600 text-amber-400 bg-amber-950/20'
+                        }`}
+                      >
+                        {detailResult.success
+                          ? 'HTTP 200 — consulta detalhada concluída'
+                          : detailResult.error_code || 'Erro na consulta detalhada'}
+                      </Badge>
+                      <span className="text-xs font-medium text-white">
+                        Consulta Detalhada (tipoConsulta=bankslip)
+                      </span>
+                    </div>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      onClick={() => copyResultToClipboard(detailResult)}
+                      className="border-zinc-800 text-zinc-300 hover:text-white hover:bg-zinc-800 text-xs h-8 gap-1.5"
+                    >
+                      <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>Copiar JSON</span>
+                    </Button>
+                  </div>
+
+                  {detailQuery && (
+                    <p className="text-[11px] text-zinc-500 font-mono">
+                      bill_id consultado:{' '}
+                      <strong className="text-zinc-300">{detailQuery.billId}</strong>{' '}
+                      (beneficiaryCode.bankNumber — número enviado: {detailQuery.bankNumberSent})
+                    </p>
+                  )}
+
+                  {detailResult.success && detailResult.bill ? (
+                    <dl className="grid grid-cols-1 sm:grid-cols-2 gap-x-6 gap-y-2 p-3 rounded-lg bg-[#0d0d12] border border-zinc-800 text-xs">
+                      <BillField label="Nome do pagador" value={detailResult.bill.payer?.name} />
+                      <BillField
+                        label="CPF/CNPJ do pagador"
+                        value={
+                          detailResult.bill.payer?.document_number
+                            ? `${detailResult.bill.payer?.document_type || 'Documento'}: ${detailResult.bill.payer?.document_number}`
+                            : null
+                        }
+                      />
+                      <BillField
+                        label="Linha Digitável"
+                        value={detailResult.bill.bankslip?.digitable_line}
+                      />
+                      <BillField
+                        label="Código de Barras"
+                        value={detailResult.bill.bankslip?.bar_code}
+                      />
+                      <BillField label="Nosso Número" value={detailResult.bill.bank_number} />
+                      <BillField
+                        label="Convênio (beneficiaryCode)"
+                        value={detailResult.bill.beneficiary_code}
+                      />
+                      <BillField label="Vencimento" value={detailResult.bill.due_date} />
+                      <BillField label="Valor nominal" value={detailResult.bill.nominal_value} />
+                      <BillField
+                        label="Situação"
+                        value={
+                          detailResult.bill.status
+                            ? detailResult.bill.status_complement
+                              ? `${detailResult.bill.status} — ${detailResult.bill.status_complement}`
+                              : detailResult.bill.status
+                            : null
+                        }
+                      />
+                      <BillField label="Valor pago" value={detailResult.bill.paid_value} />
+                    </dl>
+                  ) : (
+                    <div className="p-2.5 rounded bg-amber-950/20 border border-amber-800/40 text-amber-300 text-xs flex items-start gap-2">
+                      <Info className="h-4 w-4 shrink-0 mt-0.5" aria-hidden="true" />
+                      <span>
+                        {detailResult.message ||
+                          'O Santander não retornou dados detalhados para este boleto.'}
+                      </span>
+                    </div>
+                  )}
+
+                  {/* CORREÇÃO 04 — diagnóstico do JSON original sanitizado */}
+                  <details className="rounded-lg bg-[#08080b] border border-zinc-800 p-3">
+                    <summary className="cursor-pointer text-xs text-zinc-300 font-medium select-none">
+                      Diagnóstico — JSON original recebido do Santander (sanitizado)
+                    </summary>
+                    <div className="mt-2 space-y-1 text-[11px] font-mono text-zinc-400">
+                      <p>HTTP: {detailResult.http_status ?? '—'}</p>
+                      <p>returnCode: {detailResult.return_code || '—'}</p>
+                      <p>
+                        mensagem: {detailResult.sanitized_message || detailResult.message || '—'}
+                      </p>
+                      <p>duração da consulta: {detailResult.duration_ms ?? '—'} ms</p>
+                    </div>
+                    <pre className="mt-2 text-xs font-mono text-zinc-300 whitespace-pre-wrap break-all">
+                      {JSON.stringify(detailResult.sanitized_json ?? detailResult, null, 2)}
+                    </pre>
+                  </details>
                 </div>
               )}
             </CardContent>

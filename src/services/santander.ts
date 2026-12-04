@@ -1,10 +1,13 @@
-// src/services/santander.ts (v0.0.12)
+// src/services/santander.ts (v0.0.13)
 // Serviço do painel para a integração Santander (Skip Cloud -> Cloudflare Worker mTLS).
 // Cada ambiente (sandbox | production) tem linha própria em santander_configs, com
 // dados, status, token e logs independentes. Em Produção, Client ID/Secret ficam só
 // no Cloudflare Worker (secrets SANTANDER_PROD_CLIENT_ID / SANTANDER_PROD_CLIENT_SECRET).
-// Rotas do Worker: Sandbox POST /auth/token + GET /bills;
-// Produção POST /production/auth/token + GET /production/bills.
+// Rotas do Worker: Sandbox POST /auth/token + GET /bills + GET /bill-detail;
+// Produção POST /production/auth/token + GET /production/bills + GET /production/bill-detail.
+// v0.0.13 (OpenAPI 3.0.3 oficial): Nosso Número string 1–13 dígitos (DV com
+// separador aceito), _content aceito como objeto/array/vazio/incompleto e
+// consulta detalhada GET /bills/{bill_id}?tipoConsulta=bankslip.
 import pb from '@/lib/pocketbase/client'
 
 export type SantanderEnvironment = 'sandbox' | 'production'
@@ -99,19 +102,38 @@ export interface SantanderBill {
   bank_number: string
   client_number: string | null
   bill_id: string | null
-  payer_name: string | null
-  payer_document: string | null
-  payer_document_kind: 'CPF' | 'CNPJ' | null
-  your_number: string | null
+  /** CORREÇÃO 02: documentNumber no BankSlipSimpleResponse é o documento do BENEFICIÁRIO. */
+  document_number_beneficiary: string | null
+  participant_code: string | null
   issue_date: string | null
   due_date: string | null
   nominal_value: string | null
   status: string | null
   status_complement: string | null
+  interest_value: string | null
+  discount_value: string | null
+  deduction_value: string | null
   paid_value: string | null
-  paid_date: string | null
   return_code: string | null
-  return_message: string | null
+  return_ok?: boolean
+  records_returned?: number
+}
+
+/** Diagnóstico administrativo (CORREÇÃO 04): JSON original sanitizado, sem dados brutos. */
+export interface ConsultDiagnosis {
+  http_status: number | null
+  return_code: string | null
+  message: string | null
+  content_records: number | null
+  sanitized_json: string | null
+  duration_ms: number | null
+}
+
+export interface BillQuery {
+  beneficiary_code: string | null
+  bank_number_sent: string
+  bank_number_input: string
+  environment: SantanderEnvironment
 }
 
 export interface BillConsultResponse {
@@ -119,19 +141,83 @@ export interface BillConsultResponse {
   message?: string
   error_code?: string | null
   trace_id?: string | null
-  query: {
-    beneficiary_code: string | null
-    bank_number: string
-    environment: SantanderEnvironment
-  }
+  query: BillQuery
   bill: SantanderBill | null
-  overdue: boolean
+  overdue: boolean | null
+  diagnosis?: ConsultDiagnosis | null
   gateway: {
     http_status: number
     elapsed_ms: number | null
     trace_id?: string | null
   }
   duration_ms: number
+}
+
+/** Pagador (CORREÇÃO 03 — payerData do exemplo oficial do OpenAPI). */
+export interface BillPayerData {
+  name: string | null
+  document_number: string | null
+  document_type: 'CPF' | 'CNPJ' | string | null
+  address: string | null
+  neighborhood: string | null
+  city: string | null
+  state: string | null
+  zip_code: string | null
+  email: string | null
+}
+
+/** Dados do boleto (CORREÇÃO 03 — bankslipData do exemplo oficial do OpenAPI). */
+export interface BillBankslipData {
+  digitable_line: string | null
+  bar_code: string | null
+  portfolio: number | null
+  modality: number | null
+  currency: string | null
+  processing_date: string | null
+  entry_date: string | null
+  document_kind: string | null
+}
+
+export interface BillDetailResponse {
+  success: boolean
+  message?: string
+  error_code?: string | null
+  bill_id?: string
+  tipo_consulta?: string
+  query?: BillQuery & { bill_id?: string; tipo_consulta?: string }
+  bill: BillDetailBill | null
+  /** CORREÇÃO 04 — diagnóstico administrativo do JSON original sanitizado. */
+  http_status?: number | null
+  return_code?: string | null
+  sanitized_message?: string | null
+  sanitized_json?: string | null
+  duration_ms?: number | null
+  gateway?: {
+    http_status: number
+    elapsed_ms: number | null
+    trace_id?: string | null
+  }
+}
+
+/** Boleto da consulta DETALHADA (bill-detail, tipoConsulta=bankslip). */
+export interface BillDetailBill {
+  environment: SantanderEnvironment
+  bill_id: string | null
+  tipo_consulta?: string | null
+  beneficiary_code: string | null
+  bank_number: string
+  client_number: string | null
+  due_date: string | null
+  issue_date: string | null
+  nominal_value: string | null
+  status: string | null
+  status_complement: string | null
+  paid_value: string | null
+  return_code: string | null
+  return_ok: boolean
+  payer: BillPayerData
+  bankslip: BillBankslipData
+  records_returned: number
 }
 
 const AUTH_TOKEN_KEY = 'admin_auth_token'
@@ -193,13 +279,26 @@ export function testSantanderGateway(environment: SantanderEnvironment = 'sandbo
   })
 }
 
-/** POST /backend/v1/santander/consult-bill — consulta de boleto pelo Nosso Número. */
+/** POST /backend/v1/santander/consult-bill — consulta básica pelo Nosso Número. */
 export function consultSantanderBill(params: {
   environment: SantanderEnvironment
   bank_number: string
   beneficiary_code?: string
 }) {
   return request<BillConsultResponse>('/backend/v1/santander/consult-bill', {
+    method: 'POST',
+    body: JSON.stringify(params),
+  })
+}
+
+/** POST /backend/v1/santander/bill-detail — consulta DETALHADA (GET /bills/{bill_id}?tipoConsulta=bankslip). */
+export function consultSantanderBillDetail(params: {
+  environment: SantanderEnvironment
+  bank_number: string
+  beneficiary_code?: string
+  tipo_consulta?: string
+}) {
+  return request<BillDetailResponse>('/backend/v1/santander/bill-detail', {
     method: 'POST',
     body: JSON.stringify(params),
   })

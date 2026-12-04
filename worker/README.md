@@ -9,7 +9,9 @@ Este Worker é um **gateway** que recebe uma requisição autenticada, faz a aut
 - Os destinos são fixos no código: Sandbox em `trust-sandbox.api.santander.com.br`; Produção em `trust-open.api.santander.com.br`.
 - O token de acesso fica só na memória do Worker, em **caches separados por ambiente**, e **nunca** é devolvido ou registrado. Uma falha de autenticação de produção não afeta o token do Sandbox (e vice-versa).
 - **Secrets exclusivos por ambiente:** Sandbox usa `SANTANDER_CLIENT_ID` / `SANTANDER_CLIENT_SECRET`; Produção usa `SANTANDER_PROD_CLIENT_ID` / `SANTANDER_PROD_CLIENT_SECRET` (não reutiliza os do Sandbox). Nas consultas de produção, o header `X-Application-Key` recebe o `SANTANDER_PROD_CLIENT_ID`.
-- **bankNumber de produção:** 1 a 12 dígitos, **sem dígito verificador** (ex.: `000000002558-5` → enviar `2558`; zeros à esquerda são removidos no lado Skip). No Sandbox permanecem até 8 dígitos.
+- **bankNumber (v0.0.13, ambos os ambientes):** string de **1 a 13 dígitos** (schema oficial `BankNumber`, pattern `^[0-9]{1,13}$`). Zeros à esquerda e dígito verificador são **preservados** (nunca convertido para inteiro); o separador de apresentação `-` é removido (ex.: `000000002533-0` → `0000000025330`, `0000000024350` → `0000000024350`).
+- **Consulta detalhada (v0.0.13):** `GET /bill-detail` (Sandbox) e `GET /production/bill-detail` (Produção) implementam a operação oficial `GET /bills/{bill_id}?tipoConsulta=bankslip`, com `bill_id = <beneficiaryCode>.<bankNumber>` (parâmetro `BillId` do YAML).
+- **Planejado (NÃO implementado):** PDF do boleto via `POST /bills/{bill_id}/bank_slips` com body `{"payerDocumentNumber"}`. Atenção: o `BillIdPDF` tem composição **diferente** da consulta detalhada — `BankNumber.BeneficiaryCode` (nosso número primeiro) ou linha digitável completa.
 
 > **Regra de ouro:** o arquivo `key.pem` é a **chave privada** do seu certificado. Ele nunca deve ser enviado para o GitHub, colado em chats ou guardado dentro da pasta do projeto.
 
@@ -394,13 +396,27 @@ O Worker expõe as rotas de produção com destino **fixo** em `https://trust-op
 |---|---|---|
 | `/production/auth/token` | POST | `https://trust-open.api.santander.com.br/auth/oauth/v2/token` |
 | `/production/bills` | GET | `https://trust-open.api.santander.com.br/collection_bill_management/v2/bills` |
+| `/bill-detail` (Sandbox) | GET | `https://trust-sandbox.api.santander.com.br/collection_bill_management/v2/bills/{bill_id}?tipoConsulta=bankslip` |
+| `/production/bill-detail` | GET | `https://trust-open.api.santander.com.br/collection_bill_management/v2/bills/{bill_id}?tipoConsulta=bankslip` |
+
+### Publicação manual do Worker (git pull → cd worker → npx wrangler deploy)
+
+O Worker **não** é publicado automaticamente por este projeto. Após cada versão que altera `worker/src/worker.js`, publique manualmente na sua máquina:
+
+```powershell
+git pull
+cd worker
+npx wrangler deploy
+```
+
+Até publicar, as rotas novas (`/bill-detail` e `/production/bill-detail`) respondem 404 no gateway atual — o painel mostra o erro sanitizado, e o restante (token, consulta básica) continua funcionando como antes.
 
 - **Autenticação de entrada:** o mesmo Bearer `SANTANDER_GATEWAY_TOKEN` das rotas do Sandbox.
 - **mTLS:** o mesmo binding `MTLS_CERT` (`santander-client-v2`); nenhum certificado novo.
 - **Secrets:** exclusivos de produção (`SANTANDER_PROD_CLIENT_ID` / `SANTANDER_PROD_CLIENT_SECRET`); `X-Application-Key` nas consultas de produção recebe `SANTANDER_PROD_CLIENT_ID`.
 - **Cache de token:** independente por ambiente (`cachedProdToken` / `pendingProdRequest`), sem compartilhar nada com o Sandbox.
 
-### Validação (PowerShell)
+### Validação (PowerShell) — rotas de produção
 
 ```powershell
 $base = "https://mhmixx-boletos-gateway.<seu-subdominio>.workers.dev"
@@ -424,3 +440,36 @@ Resposta de **sucesso** do token de produção:
 ```json
 { "ok": true, "environment": "production", "http_status": 200, "expires_at": "2026-01-01T12:00:00.000Z", "expires_in_seconds": 3600 }
 ```
+
+---
+
+## ETAPA 05 — Consulta detalhada do pagador (a partir da v0.0.13)
+
+Nova rota no Worker, espelhando a operação oficial `GET /bills/{bill_id}?tipoConsulta=bankslip`:
+
+| Rota | Método | Uso |
+|---|---|---|
+| `/bill-detail?beneficiaryCode={convenio}&bankNumber={nossoNumero}` | GET | Sandbox |
+| `/production/bill-detail?beneficiaryCode={convenio}&bankNumber={nossoNumero}` | GET | Produção |
+
+- O Worker monta o `bill_id` como `<beneficiaryCode>.<bankNumber>` (parâmetro `BillId` do YAML) e envia `tipoConsulta=bankslip`.
+- A resposta inclui `payerData` (nome, documento, tipo, endereço), `bankslipData` (linha digitável, código de barras) e demais campos do exemplo oficial.
+- **Mesma autenticação de entrada** (Bearer `SANTANDER_GATEWAY_TOKEN`), **mesmo mTLS** (`MTLS_CERT`) e cache de token por ambiente — nada do fluxo homologado é alterado.
+
+### Validação (PowerShell)
+
+```powershell
+$base = "https://mhmixx-boletos-gateway.<seu-subdominio>.workers.dev"
+$gw   = Read-Host "Cole o SANTANDER_GATEWAY_TOKEN"
+
+# Sandbox (boleto de teste real do Sandbox)
+curl.exe -i "$base/bill-detail?beneficiaryCode=SEU_CONVENIO&bankNumber=SEU_NOSSO_NUMERO" -H "Authorization: Bearer $gw"
+
+# Produção (boletos reais de homologação: convênio 006261558)
+curl.exe -i "$base/production/bill-detail?beneficiaryCode=006261558&bankNumber=0000000024350" -H "Authorization: Bearer $gw"
+
+# Sem token -> 401
+curl.exe -i "$base/production/bill-detail?beneficiaryCode=X&bankNumber=Y"
+```
+
+A resposta tem a mesma forma das outras rotas de consulta: `ok`, `http_status`, `bill` (com `payer` e `bankslip`), `elapsed_ms` — nunca expõe token, credenciais ou corpo bruto.

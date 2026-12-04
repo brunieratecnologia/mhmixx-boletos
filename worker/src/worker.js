@@ -2,8 +2,8 @@
  * MHMIXX BOLETOS — gateway mTLS para o Santander (Cloudflare Worker).
  *
  * Ambientes: Sandbox (homologado) e Produção (Etapa 04), com caminhos distintos:
- * - Sandbox:    POST /auth/token          e GET /bills
- * - Produção:   POST /production/auth/token e GET /production/bills
+ * - Sandbox:    POST /auth/token            GET /bills            GET /bill-detail
+ * - Produção:   POST /production/auth/token GET /production/bills GET /production/bill-detail
  *
  * Funções:
  * 1. Obter o access token OAuth 2.0 (client_credentials) do Santander,
@@ -29,6 +29,10 @@
 const SANTANDER_TOKEN_URL = 'https://trust-sandbox.api.santander.com.br/auth/oauth/v2/token'
 const SANTANDER_BILLS_URL =
   'https://trust-sandbox.api.santander.com.br/collection_bill_management/v2/bills'
+const SANTANDER_BILL_DETAIL_URL =
+  'https://trust-sandbox.api.santander.com.br/collection_bill_management/v2/bills/'
+const SANTANDER_PROD_BILL_DETAIL_URL =
+  'https://trust-open.api.santander.com.br/collection_bill_management/v2/bills/'
 // --- Destinos fixos: Produção (Etapa 04) ---
 const SANTANDER_PROD_TOKEN_URL = 'https://trust-open.api.santander.com.br/auth/oauth/v2/token'
 const SANTANDER_PROD_BILLS_URL =
@@ -36,8 +40,10 @@ const SANTANDER_PROD_BILLS_URL =
 
 const ROUTE_TOKEN = '/auth/token'
 const ROUTE_BILLS = '/bills'
+const ROUTE_BILL_DETAIL = '/bill-detail'
 const ROUTE_PROD_TOKEN = '/production/auth/token'
 const ROUTE_PROD_BILLS = '/production/bills'
+const ROUTE_PROD_BILL_DETAIL = '/production/bill-detail'
 
 // Renova o token 60 segundos antes de expirar.
 const REFRESH_MARGIN_MS = 60_000
@@ -53,11 +59,13 @@ const TRACE_HEADERS = [
   'traceparent',
   'cf-ray',
 ]
-// Sandbox Santander: bankNumber com até 8 dígitos.
-const BANK_NUMBER_PATTERN = /^\d{1,8}$/
-// Produção: bankNumber com 1 a 12 dígitos, sem dígito verificador
-// (zeros à esquerda são removidos no lado Skip; o Worker valida 1-12).
-const BANK_NUMBER_PROD_PATTERN = /^\d{1,12}$/
+// OpenAPI 3.0.3 oficial (schema BankNumber): string, pattern ^[0-9]{1,13}$ —
+// 1 a 13 dígitos, zeros à esquerda PRESERVADOS, nunca convertido para inteiro.
+// O DV com separador ("000000002533-0") é aceito no lado Skip: só o separador
+// de apresentação "-" é removido antes de chegar aqui.
+const BANK_NUMBER_PATTERN = /^\d{1,13}$/
+// Produção usa o MESMO schema oficial BankNumber (1 a 13 dígitos).
+const BANK_NUMBER_PROD_PATTERN = /^\d{1,13}$/
 const BENEFICIARY_CODE_PATTERN = /^\d{1,9}$/
 
 // --- Cache em memória, SEPARADO por ambiente (nada compartilhado) ---
@@ -95,6 +103,23 @@ export default {
       return handleBillConsult(url, env)
     }
 
+    // --- Rota 2b: GET /bill-detail?billId=&tipoConsulta=bankslip (v0.0.13) ---
+    if (url.pathname === ROUTE_BILL_DETAIL) {
+      if (request.method !== 'GET') {
+        return json({ ok: false, error: 'Método não permitido.' }, 405, { Allow: 'GET' })
+      }
+      if (!(await isAuthorized(request, env))) {
+        return json({ ok: false, error: 'Não autorizado.' }, 401, { 'WWW-Authenticate': 'Bearer' })
+      }
+      return handleBillDetail(
+        url,
+        env,
+        SANTANDER_BILL_DETAIL_URL,
+        env.SANTANDER_CLIENT_ID,
+        'sandbox',
+      )
+    }
+
     // --- Rota 3: POST /production/auth/token (Etapa 04) ---
     if (url.pathname === ROUTE_PROD_TOKEN) {
       if (request.method !== 'POST') {
@@ -116,6 +141,23 @@ export default {
         return json({ ok: false, error: 'Não autorizado.' }, 401, { 'WWW-Authenticate': 'Bearer' })
       }
       return handleProdBillConsult(url, env)
+    }
+
+    // --- Rota 4b: GET /production/bill-detail?billId=&tipoConsulta=bankslip (v0.0.13) ---
+    if (url.pathname === ROUTE_PROD_BILL_DETAIL) {
+      if (request.method !== 'GET') {
+        return json({ ok: false, error: 'Método não permitido.' }, 405, { Allow: 'GET' })
+      }
+      if (!(await isAuthorized(request, env))) {
+        return json({ ok: false, error: 'Não autorizado.' }, 401, { 'WWW-Authenticate': 'Bearer' })
+      }
+      return handleBillDetail(
+        url,
+        env,
+        SANTANDER_PROD_BILL_DETAIL_URL,
+        env.SANTANDER_PROD_CLIENT_ID,
+        'production',
+      )
     }
 
     return json({ ok: false, error: 'Não encontrado.' }, 404)
@@ -161,7 +203,7 @@ async function handleBillConsult(url, env) {
       {
         ok: false,
         error:
-          'Parâmetro bankNumber inválido: informe o Nosso Número em dígitos (até 8 no Sandbox).',
+          'Parâmetro bankNumber inválido: informe o Nosso Número em dígitos, de 1 a 13 posições (ex.: 0000000024350).',
       },
       400,
     )
@@ -599,8 +641,9 @@ async function fetchNewProdToken(env) {
 /**
  * Consulta individual de boleto em PRODUÇÃO:
  * GET /production/bills?beneficiaryCode=&bankNumber=
- * bankNumber: 1 a 12 dígitos, sem dígito verificador (ex.: 000000002558-5 → "2558",
- * com zeros à esquerda removidos no lado Skip).
+ * bankNumber: string de 1 a 13 dígitos (schema BankNumber do OpenAPI oficial),
+ * zeros à esquerda preservados; o DV com separador "000000002533-0" é aceito
+ * no lado Skip, que envia apenas os dígitos.
  */
 async function handleProdBillConsult(url, env) {
   const beneficiaryCode = (url.searchParams.get('beneficiaryCode') || '').trim()
@@ -617,7 +660,7 @@ async function handleProdBillConsult(url, env) {
       {
         ok: false,
         error:
-          'Parâmetro bankNumber inválido: informe o Nosso Número em dígitos, de 1 a 12 posições, sem dígito verificador (ex.: 000000002558-5 → 2558).',
+          'Parâmetro bankNumber inválido: informe o Nosso Número em dígitos, de 1 a 13 posições (ex.: 0000000024350).',
       },
       400,
     )
@@ -754,6 +797,160 @@ async function handleProdBillConsult(url, env) {
 // ==========================================================================
 // Utilitários comuns
 // ==========================================================================
+
+/**
+ * Consulta detalhada do boleto (v0.0.13, OpenAPI oficial):
+ * GET /bills/{bill_id}?tipoConsulta=bankslip
+ * O parâmetro BillId do YAML é "<beneficiaryCode>.<bankNumber>" (código do
+ * convênio ponto Nosso Número). Fluxo idêntico ao da consulta básica:
+ * destino fixo, Access Token interno, env.MTLS_CERT.fetch, redirect manual e
+ * erros sanitizados com json(body, status).
+ */
+async function handleBillDetail(url, env, baseBillUrl, applicationKey, environment) {
+  const billId = (url.searchParams.get('billId') || '').trim()
+  const consultType = (url.searchParams.get('tipoConsulta') || 'bankslip').trim()
+
+  // BillIdType: maxLength 47, apenas dígitos e ponto ("<BeneficiaryCode>.<BankNumber>").
+  if (!billId || !/^\d{1,9}\.\d{1,13}$/.test(billId)) {
+    return json(
+      {
+        ok: false,
+        error:
+          'Parâmetro billId inválido: informe <convênio>.<Nosso Número> (ex.: 006261558.0000000024350).',
+      },
+      400,
+    )
+  }
+  if (!/^(default|bankslip|settlement|registry|duplicate)$/.test(consultType)) {
+    return json({ ok: false, error: 'Parâmetro tipoConsulta inválido.' }, 400)
+  }
+
+  // Garante o Access Token (cache por ambiente), sem devolvê-lo.
+  const tokenOutcome =
+    environment === 'production' ? await getProdTokenStatus(env) : await getTokenStatus(env)
+  if (!tokenOutcome.body || tokenOutcome.body.ok !== true) {
+    return json(
+      { ok: false, error_stage: 'token', ...(tokenOutcome.body || {}) },
+      tokenOutcome.status || 502,
+    )
+  }
+
+  const target =
+    baseBillUrl + encodeURIComponent(billId) + '?tipoConsulta=' + encodeURIComponent(consultType)
+
+  const startedAt = Date.now()
+  let upstream
+  try {
+    upstream = await env.MTLS_CERT.fetch(target, {
+      method: 'GET',
+      headers: {
+        Authorization:
+          'Bearer ' + (environment === 'production' ? cachedProdToken.value : cachedToken.value),
+        'X-Application-Key': applicationKey,
+        Accept: 'application/json',
+      },
+      redirect: 'manual',
+    })
+  } catch (err) {
+    return json(
+      {
+        ok: false,
+        environment: environment,
+        http_status: null,
+        error_stage: 'transport',
+        error: 'Falha de transporte TLS com o Santander (sem resposta HTTP).',
+        transport_message: sanitize(err && err.message, env),
+        elapsed_ms: Date.now() - startedAt,
+      },
+      502,
+    )
+  }
+
+  const elapsedMs = Date.now() - startedAt
+  const httpStatus = upstream.status
+  const base = {
+    environment: environment,
+    bill_id: billId,
+    tipo_consulta: consultType,
+    http_status: httpStatus,
+    elapsed_ms: elapsedMs,
+    content_type: sanitize(upstream.headers.get('content-type') || undefined, env),
+    ...extractTraceId(upstream.headers),
+  }
+
+  if (httpStatus >= 300 && httpStatus < 400) {
+    return json(
+      {
+        ok: false,
+        http_status: null,
+        ...base,
+        error_stage: 'redirect',
+        error: `Redirecionamento HTTP ${httpStatus} bloqueado: o gateway não segue redirecionamentos do Santander.`,
+        location_host: locationHost(upstream.headers.get('location')),
+      },
+      502,
+    )
+  }
+
+  if (httpStatus === 404) {
+    return json(
+      {
+        ok: false,
+        error_stage: 'http',
+        http_status: 404,
+        error: 'Boleto não encontrado para o bill_id informado.',
+        ...base,
+      },
+      404,
+    )
+  }
+
+  if (!upstream.ok) {
+    const details = await readErrorDetails(upstream, env)
+    return json(
+      {
+        ok: false,
+        http_status: null,
+        ...base,
+        error_stage: 'http',
+        error: `O Santander recusou a consulta detalhada (HTTP ${httpStatus}).`,
+        ...details,
+      },
+      502,
+    )
+  }
+
+  let data
+  try {
+    data = await upstream.json()
+  } catch {
+    return json(
+      {
+        ok: false,
+        http_status: null,
+        ...base,
+        error_stage: 'response',
+        error: 'Resposta da consulta detalhada do Santander não é JSON válido.',
+      },
+      502,
+    )
+  }
+
+  // Devolve a resposta do Santander sem filtros: o backend Skip sanitiza.
+  return json(
+    {
+      ok: true,
+      environment: environment,
+      error_stage: null,
+      http_status: httpStatus,
+      elapsed_ms: elapsedMs,
+      bill_id: billId,
+      tipo_consulta: consultType,
+      bill: data,
+    },
+    200,
+  )
+}
 
 /** Lê o corpo de um erro HTTP do Santander e extrai só campos de diagnóstico:
  * código OAuth (error), descrição OAuth (error_description) e uma mensagem curta.

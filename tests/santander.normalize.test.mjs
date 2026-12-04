@@ -31,11 +31,13 @@ function composeBillId(beneficiaryCode, bankNumber) {
   return String(beneficiaryCode).trim() + '.' + String(bankNumber).trim()
 }
 
-/** Nosso Número oficial: string de 1 a 13 dígitos, com zeros à esquerda
- * preservados e DV aceito (separador "-" removido, nunca convertido p/ inteiro). */
+/** Nosso Número oficial: string de 1 a 13 dígitos, com zeros à esquerda e DV
+ * preservados quando fornecidos (nunca convertido p/ inteiro). Aceita o número
+ * completo com o separador de apresentação "-" (removido) OU sem ele — mas
+ * "000000002533-0" envia "0000000025330" (DV mantido, separador não é DV). */
 function normalizeBankNumber(raw) {
   let value = String(raw ?? '').trim()
-  value = value.split('-')[0] // remove DV com separador "000000002533-0"
+  value = value.replace(/-/g, '') // remove apenas o separador de apresentação "-"
   value = value.replace(/\s+/g, '')
   if (!/^\d{1,13}$/.test(value)) return null
   return value
@@ -124,9 +126,11 @@ test('Nosso Número 0000000024350 é aceito sem alteração', () => {
   assert.equal(normalizeBankNumber('0000000024350'), '0000000024350')
 })
 
-test('Nosso Número com DV separado por hífen remove só o separador', () => {
+test('Nosso Número com separador "-" mantém o DV e remove só o separador', () => {
   assert.equal(normalizeBankNumber('000000002533-0'), '0000000025330')
   assert.equal(normalizeBankNumber('24350-1'), '243501')
+  // O MESMO número sem separador chega idêntico ao Santander:
+  assert.equal(normalizeBankNumber('0000000025330'), '0000000025330')
 })
 
 test('Nosso Número 1 dígito e 13 dígitos são aceitos', () => {
