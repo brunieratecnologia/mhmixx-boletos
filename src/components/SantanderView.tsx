@@ -10,7 +10,6 @@ import {
   Wifi,
   Loader2,
   Lock,
-  Clock,
   CheckCircle2,
   XCircle,
   AlertTriangle,
@@ -19,14 +18,7 @@ import {
   Check,
 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
-import {
-  Card,
-  CardContent,
-  CardDescription,
-  CardHeader,
-  CardTitle,
-  CardFooter,
-} from '@/components/ui/card'
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import {
   Form,
   FormControl,
@@ -37,21 +29,16 @@ import {
   FormMessage,
 } from '@/components/ui/form'
 import { Input } from '@/components/ui/input'
-import { Label } from '@/components/ui/label'
 import { Badge } from '@/components/ui/badge'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import {
   getSantanderStatus,
   saveSantanderConfig,
-  testSantanderConnection,
   testSantanderGateway,
   GatewayTestResponse,
-  getSantanderToken,
   consultSantanderBill,
   consultSantanderBillDetail,
   SantanderStatusResponse,
-  TestConnectionResponse,
-  TokenResponse,
   BillConsultResponse,
   BillDetailResponse,
   SantanderEnvironment,
@@ -111,9 +98,7 @@ export default function SantanderView() {
   const [status, setStatus] = useState<SantanderStatusResponse | null>(null)
   const [loadingStatus, setLoadingStatus] = useState(true)
 
-  // Ações de teste e token
-  const [testingConnection, setTestingConnection] = useState(false)
-  const [testResult, setTestResult] = useState<TestConnectionResponse | null>(null)
+  // Ações de teste (CORREÇÃO 05: único teste, via gateway Cloudflare Worker)
 
   // Teste via gateway Cloudflare Worker (executado pelo backend)
   const [testingGateway, setTestingGateway] = useState(false)
@@ -184,7 +169,6 @@ export default function SantanderView() {
   useEffect(() => {
     loadStatus(environment)
     // Resultados anteriores pertencem ao outro ambiente: limpa ao trocar.
-    setTestResult(null)
     setGatewayResult(null)
     setBillResult(null)
     setDetailResult(null)
@@ -206,25 +190,6 @@ export default function SantanderView() {
       }
     } catch {
       toast.error('Falha de comunicação ao salvar.')
-    }
-  }
-
-  async function handleTestConnection() {
-    setTestingConnection(true)
-    setTestResult(null)
-    try {
-      const res = await testSantanderConnection(environment)
-      setTestResult(res)
-      if (res.reachable) {
-        toast.success(res.message || 'Host Santander Sandbox alcançado!')
-      } else {
-        toast.error(res.message || 'Falha ao testar conectividade.')
-      }
-      await loadStatus(environment)
-    } catch {
-      toast.error('Erro ao executar teste de conexão.')
-    } finally {
-      setTestingConnection(false)
     }
   }
 
@@ -418,12 +383,6 @@ export default function SantanderView() {
             className="text-xs data-[state=active]:bg-orange-600 data-[state=active]:text-white"
           >
             Credenciais & Conexão
-          </TabsTrigger>
-          <TabsTrigger
-            value="token"
-            className="text-xs data-[state=active]:bg-orange-600 data-[state=active]:text-white"
-          >
-            Solicitar Access Token
           </TabsTrigger>
           <TabsTrigger
             value="query"
@@ -637,60 +596,6 @@ export default function SantanderView() {
                 </CardContent>
               </Card>
 
-              {/* Resultado do Teste de Conexão */}
-              {testResult && (
-                <Card
-                  className={`border shadow-md ${testResult.reachable ? 'bg-emerald-950/20 border-emerald-800/40' : 'bg-red-950/20 border-red-800/40'}`}
-                >
-                  <CardHeader className="pb-2">
-                    <CardTitle className="text-sm font-semibold flex items-center gap-2">
-                      {testResult.reachable ? (
-                        <>
-                          <CheckCircle2 className="h-4 w-4 text-emerald-400" aria-hidden="true" />
-                          <span className="text-emerald-400">
-                            Host Santander Alcançado com Sucesso
-                          </span>
-                        </>
-                      ) : (
-                        <>
-                          <XCircle className="h-4 w-4 text-red-400" aria-hidden="true" />
-                          <span className="text-red-400">Falha ao Alcançar Host Santander</span>
-                        </>
-                      )}
-                    </CardTitle>
-                  </CardHeader>
-                  <CardContent className="space-y-2 text-xs">
-                    <p className="text-zinc-300">{testResult.message}</p>
-                    <div className="grid grid-cols-2 gap-2 p-2.5 rounded bg-black/40 font-mono text-[11px] text-zinc-400">
-                      <div>
-                        Host: <span className="text-zinc-200">{testResult.host}</span>
-                      </div>
-                      <div>
-                        Latência: <span className="text-zinc-200">{testResult.duration_ms} ms</span>
-                      </div>
-                      <div>
-                        HTTP Status: <span className="text-zinc-200">{testResult.http_status}</span>
-                      </div>
-                      <div>
-                        Secret no Cofre:{' '}
-                        <span
-                          className={
-                            testResult.client_secret_configured
-                              ? 'text-emerald-400'
-                              : 'text-amber-400'
-                          }
-                        >
-                          {testResult.client_secret_configured ? 'Sim' : 'Não'}
-                        </span>
-                      </div>
-                    </div>
-                    {testResult.notes && (
-                      <p className="text-[11px] text-zinc-400 mt-1">{testResult.notes}</p>
-                    )}
-                  </CardContent>
-                </Card>
-              )}
-
               {/* Resultado do teste via gateway (Skip Cloud → Worker → Santander) */}
               {gatewayView && (
                 <Card
@@ -832,185 +737,6 @@ export default function SantanderView() {
               </Card>
             </div>
           </div>
-        </TabsContent>
-
-        {/* TAB 2: Solicitar Access Token */}
-        <TabsContent value="token" className="space-y-4">
-          <Card className="bg-[#121217] border-zinc-800 shadow-lg">
-            <CardHeader>
-              <CardTitle className="text-base font-semibold text-white flex items-center gap-2">
-                <Clock className="h-4 w-4 text-orange-500" aria-hidden="true" />
-                Solicitação de Access Token OAuth 2.0
-              </CardTitle>
-              <CardDescription className="text-xs text-zinc-400">
-                Executa POST para{' '}
-                <span className="font-mono text-zinc-300">
-                  {environment === 'production'
-                    ? 'https://trust-open.api.santander.com.br/auth/oauth/v2/token'
-                    : 'https://trust-sandbox.api.santander.com.br/auth/oauth/v2/token'}
-                </span>{' '}
-                usando Client Credentials com autenticação mTLS
-                {environment === 'production' ? ' (rota de produção do Worker)' : ''}.
-              </CardDescription>
-            </CardHeader>
-            <CardContent className="space-y-4">
-              <div className="p-3.5 rounded-lg bg-zinc-900/60 border border-zinc-800 space-y-2 text-xs">
-                <div className="flex items-center justify-between">
-                  <span className="text-zinc-400">Client ID configurado:</span>
-                  <span className="font-mono text-zinc-200">
-                    {isProd
-                      ? 'Gerenciado pelo Cloudflare Worker'
-                      : configForm.watch('client_id') || 'Não configurado'}
-                  </span>
-                </div>
-                <div className="flex items-center justify-between">
-                  <span className="text-zinc-400">
-                    {isProd
-                      ? 'Client Secret no Cloudflare Worker:'
-                      : 'Client Secret no cofre backend:'}
-                  </span>
-                  <Badge
-                    variant="outline"
-                    className={
-                      isProd
-                        ? 'border-sky-700 text-sky-400 bg-sky-950/20 text-[10px]'
-                        : status?.backend_secrets.client_secret_present
-                          ? 'border-emerald-700 text-emerald-400 bg-emerald-950/20 text-[10px]'
-                          : 'border-amber-700 text-amber-400 bg-amber-950/20 text-[10px]'
-                    }
-                  >
-                    {isProd
-                      ? 'SANTANDER_PROD_CLIENT_SECRET (Worker)'
-                      : status?.backend_secrets.client_secret_present
-                        ? 'Configurado no cofre'
-                        : 'Pendente de configuração'}
-                  </Badge>
-                </div>
-                <div className="flex items-center justify-between">
-                  <span className="text-zinc-400">Certificado mTLS:</span>
-                  <Badge
-                    variant="outline"
-                    className={
-                      status?.backend_secrets.certificate_present
-                        ? 'border-emerald-700 text-emerald-400 bg-emerald-950/20 text-[10px]'
-                        : 'border-zinc-700 text-zinc-400 text-[10px]'
-                    }
-                  >
-                    {status?.backend_secrets.type}
-                  </Badge>
-                </div>
-                <div className="flex items-center justify-between">
-                  <span className="text-zinc-400">Token em cache ({envLabel}):</span>
-                  <span className="text-zinc-300">
-                    {status?.config?.has_valid_token
-                      ? `Ativo (expira em ${status.config.token_expires_at ? formatDateTime(status.config.token_expires_at) : '—'})`
-                      : 'Sem token válido no momento'}
-                  </span>
-                </div>
-              </div>
-
-              <div className="flex items-center gap-3">
-                <Button
-                  type="button"
-                  onClick={handleRequestToken}
-                  disabled={requestingToken || (!isProd && !configForm.watch('client_id'))}
-                  className="bg-orange-600 hover:bg-orange-500 text-white text-xs font-medium px-5 gap-2 shadow-[0_0_15px_rgba(234,88,12,0.3)]"
-                >
-                  {requestingToken ? (
-                    <>
-                      <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
-                      Solicitando ao Santander...
-                    </>
-                  ) : (
-                    <>
-                      <Key className="h-3.5 w-3.5" aria-hidden="true" />
-                      Solicitar Novo Access Token
-                    </>
-                  )}
-                </Button>
-              </div>
-
-              {/* Resultado da solicitação de token */}
-              {tokenResult && (
-                <div className="mt-4 space-y-3">
-                  <div
-                    role="alert"
-                    className={`p-4 rounded-lg border text-xs ${
-                      tokenResult.success
-                        ? 'bg-emerald-950/20 border-emerald-800/60 text-emerald-200'
-                        : 'bg-red-950/30 border-red-800/60 text-red-200'
-                    }`}
-                  >
-                    <div className="flex items-center gap-2 font-semibold mb-1">
-                      {tokenResult.success ? (
-                        <>
-                          <CheckCircle2 className="h-4 w-4 text-emerald-400" aria-hidden="true" />
-                          <span>Token Obtido com Sucesso</span>
-                        </>
-                      ) : (
-                        <>
-                          <AlertTriangle className="h-4 w-4 text-red-400" aria-hidden="true" />
-                          <span>Resposta de Erro na Autenticação Santander</span>
-                        </>
-                      )}
-                    </div>
-                    <p className="text-zinc-300 mt-1">{tokenResult.message}</p>
-
-                    {tokenResult.success && tokenResult.expires_at && (
-                      <div className="mt-3 p-3 rounded bg-black/40 border border-emerald-800/40 font-mono text-[11px] space-y-1 text-zinc-300">
-                        <div>
-                          Data de Validade:{' '}
-                          <strong className="text-emerald-400">
-                            {new Date(tokenResult.expires_at).toLocaleString('pt-BR')}
-                          </strong>
-                        </div>
-                        <div>
-                          Tempo de Expiração:{' '}
-                          <strong>{tokenResult.expires_in} segundos (~15 min)</strong>
-                        </div>
-                        <div>
-                          Tipo: <strong>{tokenResult.token_type}</strong>
-                        </div>
-                        <div>
-                          Token Sanitizado:{' '}
-                          <strong className="text-zinc-400">{tokenResult.sanitized_token}</strong>
-                        </div>
-                        <div>
-                          Duração da Chamada: <strong>{tokenResult.duration_ms} ms</strong>
-                        </div>
-                      </div>
-                    )}
-
-                    {!tokenResult.success && (
-                      <div className="mt-3 p-3 rounded bg-black/50 border border-red-800/40 text-[11px] space-y-1 text-zinc-300">
-                        {tokenResult.error_code && (
-                          <div>
-                            Código de Erro:{' '}
-                            <strong className="font-mono text-red-400">
-                              {tokenResult.error_code}
-                            </strong>
-                          </div>
-                        )}
-                        {tokenResult.technical_details && (
-                          <div className="text-zinc-400">
-                            Detalhes Técnicos:{' '}
-                            <span className="font-mono text-xs">
-                              {tokenResult.technical_details}
-                            </span>
-                          </div>
-                        )}
-                        {tokenResult.resolution && (
-                          <div className="text-amber-300 mt-2 font-medium">
-                            Orientação: {tokenResult.resolution}
-                          </div>
-                        )}
-                      </div>
-                    )}
-                  </div>
-                </div>
-              )}
-            </CardContent>
-          </Card>
         </TabsContent>
 
         {/* TAB 3: Consulta de Boleto */}

@@ -203,7 +203,7 @@ export default function DashboardView({ onNavigate }: DashboardViewProps) {
               <Lock className="h-4 w-4 text-orange-500" aria-hidden="true" />
             </div>
             <CardTitle className="text-xl font-bold text-white flex items-center gap-2">
-              <span className="text-orange-400">v0.0.10 Protegida</span>
+              <span className="text-orange-400">v0.0.13 Protegida</span>
             </CardTitle>
           </CardHeader>
           <CardContent className="space-y-2">
