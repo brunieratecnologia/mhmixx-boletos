@@ -408,6 +408,10 @@ routerAdd('POST', '/backend/v1/santander/bill-pdf', (e) => {
     head = ''
   }
   var signatureOk = head.indexOf('%PDF-') === 0
+  // v0.0.23 — o Worker normaliza o tipo para application/pdf (origem pode ser
+  // application/octet-stream). Qualquer outro tipo é rejeitado.
+  var contentTypeOk =
+    contentType === 'application/pdf' || contentType === 'application/octet-stream'
 
   function sanitizeDiag(raw) {
     if (!raw || typeof raw !== 'object') return null
@@ -433,12 +437,18 @@ routerAdd('POST', '/backend/v1/santander/bill-pdf', (e) => {
       download_final_host: sanitizeText(raw.download_final_host),
       download_followed_redirect: Boolean(raw.download_followed_redirect),
       storage_error_code: sanitizeText(raw.storage_error_code),
+      // v0.0.23 — validação de conteúdo: assinatura %PDF-, Content-Type de origem
+      // aceito e o tipo normalizado (application/pdf). Nunca URL nem SAS.
+      pdf_signature_ok: typeof raw.pdf_signature_ok === 'boolean' ? raw.pdf_signature_ok : null,
+      content_type_ok: typeof raw.content_type_ok === 'boolean' ? raw.content_type_ok : null,
+      original_content_type: sanitizeText(raw.original_content_type),
+      normalized_content_type: sanitizeText(raw.normalized_content_type),
       elapsed_ms: sanitizeNumber(raw.elapsed_ms),
     }
   }
   const diag = sanitizeDiag(dlDiag)
 
-  if (!signatureOk) {
+  if (!signatureOk || !contentTypeOk) {
     writeLog({
       environment: environment,
       status: 'error',
@@ -459,8 +469,9 @@ routerAdd('POST', '/backend/v1/santander/bill-pdf', (e) => {
     return e.json(502, {
       success: false,
       error_code: 'PDF_SIGNATURE_INVALID',
-      message:
-        'O arquivo recebido do gateway não é um PDF válido (assinatura %PDF- ausente) — nenhum erro XML/HTML é aceito como boleto.',
+      message: !contentTypeOk
+        ? 'O arquivo recebido do gateway não tem Content-Type de PDF aceito — nenhum XML/HTML/JSON é aceito como boleto.'
+        : 'O arquivo recebido do gateway não é um PDF válido (assinatura %PDF- ausente) — nenhum erro XML/HTML é aceito como boleto.',
       environment: environment,
       download: diag,
       duration_ms: duration,
@@ -502,7 +513,7 @@ routerAdd('POST', '/backend/v1/santander/bill-pdf', (e) => {
     pdf: {
       content_base64: b64,
       size_bytes: sizeBytes,
-      content_type: contentType || 'application/pdf',
+      content_type: 'application/pdf',
       signature_ok: true,
       generated_at: genAt,
       link_host: linkHost,

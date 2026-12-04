@@ -188,6 +188,12 @@ async function downloadBillPdf(link, base) {
     blocked_stage: null, // 'initial' | 'redirect' | null
     redirect_count: 0,
     storage_error_code: null,
+    // v0.0.23 — validação de conteúdo do PDF: assinatura %PDF- e Content-Type
+    // de origem normalizado (application/pdf | application/octet-stream).
+    pdf_signature_ok: null,
+    content_type_ok: null,
+    original_content_type: null,
+    normalized_content_type: null,
     elapsed_ms: null,
   }
 
@@ -308,17 +314,27 @@ async function downloadBillPdf(link, base) {
       }
     }
 
-    // Não é aceito XML/HTML de erro como PDF válido: só application/pdf com
-    // assinatura %PDF- passa (XML/HTML de erro é convertido em diagnóstico).
+    // v0.0.23 — aceita Content-Type de origem application/pdf OU
+    // application/octet-stream. A assinatura %PDF- (5 bytes) é OBRIGATÓRIA:
+    // XML/HTML/JSON de erro ou binário sem assinatura são rejeitados.
+    // O tipo devolvido ao backend é sempre o normalizado application/pdf,
+    // e só depois de validar o conteúdo binário.
     const bytes = new Uint8Array(buffer)
-    const signatureOk =
-      bytes.length > 4 &&
+    const pdfSignatureOk =
+      bytes.length >= 5 &&
       bytes[0] === 0x25 &&
       bytes[1] === 0x50 &&
       bytes[2] === 0x44 &&
-      bytes[3] === 0x46 // %PDF-
-    const contentTypeOk = /pdf/i.test(contentType)
-    if (!signatureOk || !contentTypeOk) {
+      bytes[3] === 0x46 &&
+      bytes[4] === 0x2d // %PDF-
+    const originalMime = contentType.split(';')[0].trim().toLowerCase()
+    const contentTypeOk =
+      originalMime === 'application/pdf' || originalMime === 'application/octet-stream'
+    diag.pdf_signature_ok = pdfSignatureOk
+    diag.content_type_ok = contentTypeOk
+    diag.original_content_type = sanitize(originalMime || undefined) || null
+    diag.normalized_content_type = pdfSignatureOk && contentTypeOk ? 'application/pdf' : null
+    if (!pdfSignatureOk || !contentTypeOk) {
       diag.storage_error_code = storageErrorCode(
         upstream,
         new TextDecoder().decode(buffer).slice(0, MAX_BODY_CHARS),
@@ -326,7 +342,11 @@ async function downloadBillPdf(link, base) {
       return {
         error: diag.storage_error_code
           ? `O armazenamento devolveu um erro em vez do PDF (${diag.storage_error_code}).`
-          : 'O arquivo baixado não é um PDF válido (assinatura %PDF- ausente ou Content-Type incompatível).',
+          : !contentTypeOk
+            ? 'O arquivo baixado não é um PDF válido (Content-Type de origem não aceito: ' +
+              (diag.original_content_type || 'ausente') +
+              ').'
+            : 'O arquivo baixado não é um PDF válido (assinatura %PDF- ausente).',
         diag,
       }
     }
@@ -339,7 +359,7 @@ async function downloadBillPdf(link, base) {
           .join(''),
       ),
       size_bytes: bytes.length,
-      content_type: contentType || 'application/pdf',
+      content_type: 'application/pdf',
       diag,
     }
   }
