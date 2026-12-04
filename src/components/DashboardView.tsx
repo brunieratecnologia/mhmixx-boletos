@@ -80,7 +80,7 @@ export default function DashboardView({ onNavigate }: DashboardViewProps) {
           <h1 className="text-2xl font-bold tracking-tight text-white flex items-center gap-2.5">
             Dashboard Geral
             <Badge className="bg-orange-600/20 text-orange-400 border border-orange-500/30 font-mono text-xs">
-              MHMIXX BOLETOS v0.0.14
+              MHMIXX BOLETOS v0.0.17
             </Badge>
           </h1>
           <p className="text-xs text-zinc-400 mt-1">

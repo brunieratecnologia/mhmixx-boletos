@@ -215,6 +215,10 @@ export interface BillDetailBill {
   paid_value: string | null
   return_code: string | null
   return_ok: boolean
+  /** v0.0.14: identidade do boleto validada no backend (bankNumber consultado = retornado). */
+  identity_ok?: boolean
+  /** Aviso quando o bankNumber retornado difere do consultado (null/ausente = OK). */
+  identity_note?: string | null
   payer: BillPayerData
   bankslip: BillBankslipData
   records_returned: number

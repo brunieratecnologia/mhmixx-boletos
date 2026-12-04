@@ -91,8 +91,8 @@ const billSchema = z.object({
 
 type BillFormValues = z.infer<typeof billSchema>
 
-/** Versão exibida nas telas (v0.0.14 — parser detalhada aceita resposta na raiz + tela única). */
-const APP_VERSION = '0.0.14'
+/** Versão exibida nas telas (v0.0.17 — tela única de consulta completa de boleto). */
+const APP_VERSION = '0.0.17'
 
 export default function SantanderView() {
   const [status, setStatus] = useState<SantanderStatusResponse | null>(null)
@@ -227,32 +227,6 @@ export default function SantanderView() {
           message: status.last_gateway_test.summary,
         }
       : null
-
-  async function onConsultBill(values: BillFormValues) {
-    setConsultingBill(true)
-    setBillResult(null)
-    try {
-      const res = await consultSantanderBill({
-        bank_number: values.bank_number,
-        beneficiary_code: values.beneficiary_code || configForm.getValues('beneficiary_code'),
-        environment,
-      })
-      setBillResult(res)
-      if (res.success) {
-        toast.success(
-          environment === 'production'
-            ? 'Boleto consultado com sucesso no Santander Produção!'
-            : 'Boleto consultado com sucesso no Santander Sandbox!',
-        )
-      } else {
-        toast.error(res.message || 'Resposta com erro da API de boletos.')
-      }
-    } catch {
-      toast.error('Erro na chamada da consulta de boleto.')
-    } finally {
-      setConsultingBill(false)
-    }
-  }
 
   /**
    * v0.0.14 — ÚNICO botão: executa a consulta simples homologada, recupera
