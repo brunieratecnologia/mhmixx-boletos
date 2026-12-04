@@ -137,8 +137,13 @@ routerAdd('POST', '/backend/v1/santander/consult-bill', (e) => {
     )
   }
 
+  // Normaliza a URL: remove sufixo de rota salvo por engano (/auth/token, /bills…)
+  // e barra final — evita caminhos duplicados do tipo /bills/auth/token (404).
+  const gatewayBase = gatewayUrl
+    .replace(/\/+$/, '')
+    .replace(/\/(production\/)?(auth\/token|bills)$/i, '')
   const gatewayEndpoint =
-    gatewayUrl.replace(/\/+$/, '') +
+    gatewayBase +
     (environment === 'production' ? '/production/bills' : '/bills') +
     '?beneficiaryCode=' +
     encodeURIComponent(beneficiaryCode) +

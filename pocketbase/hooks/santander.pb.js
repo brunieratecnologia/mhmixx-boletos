@@ -1,54 +1,109 @@
-// pocketbase/hooks/santander.pb.js
-// Rotas administrativas para integração Santander (v0.0.1) sob /backend/v1/santander/*
-// NOTA: PocketBase JSVM executa callbacks em pools isoladas, portanto todas as funções auxiliares
-// e lógica são implementadas inline dentro do corpo de cada callback routerAdd.
+// pocketbase/hooks/santander.pb.js (v0.0.12)
+// Rotas administrativas da integração Santander sob /backend/v1/santander/*.
+// v0.0.12: todas as rotas operam por AMBIENTE (sandbox | production) — cada
+// ambiente tem sua própria linha em santander_configs, com dados, status,
+// token e logs independentes. Em PRODUÇÃO não há Client ID/Secret no Skip:
+// as credenciais bancárias vivem apenas no Cloudflare Worker (secrets
+// SANTANDER_PROD_CLIENT_ID / SANTANDER_PROD_CLIENT_SECRET). O gateway_url é
+// normalizado antes do uso para evitar caminhos duplicados do tipo
+// /auth/token/auth/token (HTTP 404).
+// Rotas do Worker: Sandbox POST /auth/token + GET /bills;
+// Produção POST /production/auth/token + GET /production/bills.
+// NOTA: PocketBase JSVM executa callbacks em pools isoladas — lógica inline.
 
-/**
- * 1. GET /backend/v1/santander/status
- */
+// ---------- Helpers compartilhados ----------
+
+/** Normaliza a URL do gateway: remove espaços e qualquer sufixo de rota
+ * (/auth/token, /production/auth/token, /bills, /production/bills) e a barra final. */
+function normalizeGatewayUrl(raw) {
+  let url = String(raw || '').trim()
+  if (!url) return ''
+  url = url.replace(/\/+$/, '')
+  url = url.replace(/\/(production\/)?(auth\/token|bills)$/i, '')
+  return url
+}
+
+/** Monta a URL completa da rota do Worker conforme o ambiente. */
+function gatewayRoute(config, environment, route) {
+  const base = normalizeGatewayUrl(config.getString('gateway_url'))
+  const suffix = environment === 'production' ? '/production' : ''
+  return base + suffix + route // route = '/auth/token' ou '/bills'
+}
+
+/** Credenciais Skip (apenas Sandbox: em Produção vivem no Worker). */
+function hasSecret(name) {
+  try {
+    return !!($os.getenv(name) || $secrets.has(name))
+  } catch (_) {
+    return !!$os.getenv(name)
+  }
+}
+
+function loadConfig(e, environment) {
+  try {
+    return e.app.findFirstRecordByFilter('santander_configs', "environment = '" + environment + "'")
+  } catch (_) {
+    return null
+  }
+}
+
+function logOperation(e, auth, fields) {
+  try {
+    const col = e.app.findCollectionByNameOrId('integration_logs')
+    const log = new Record(col)
+    log.set('service', 'santander')
+    log.set('environment', fields.environment)
+    log.set('operation', fields.operation)
+    log.set('status', fields.status)
+    log.set('http_status', fields.http_status || 0)
+    log.set('duration_ms', fields.duration_ms || 0)
+    log.set('summary', fields.summary || '')
+    log.set('user_email', (auth && auth.email) || 'admin')
+    log.set('details', JSON.stringify(fields.details || {}))
+    e.app.save(log)
+  } catch (err) {
+    console.error('Erro ao gravar log de integração:', err)
+  }
+}
+
+// ---------- 1. GET /backend/v1/santander/status ----------
+
 routerAdd('GET', '/backend/v1/santander/status', (e) => {
   const auth = e.auth
   if (!auth || !auth.id) {
     throw new ForbiddenError('Acesso restrito a administradores autenticados.')
   }
 
-  let config = null
-  try {
-    config = e.app.findFirstRecordByFilter('santander_configs', "environment = 'sandbox'")
-  } catch (_) {}
+  const q = e.requestInfo().query || {}
+  const environment = String(q.environment || 'sandbox') === 'production' ? 'production' : 'sandbox'
+  const isProd = environment === 'production'
+  const envLabel = isProd ? 'Produção' : 'Sandbox'
 
-  const hasClientSecret = !!(
-    $os.getenv('SANTANDER_CLIENT_SECRET') || $secrets.has('SANTANDER_CLIENT_SECRET')
-  )
-  const hasCertPem = !!($os.getenv('SANTANDER_CERT_PEM') || $secrets.has('SANTANDER_CERT_PEM'))
-  const hasKeyPem = !!($os.getenv('SANTANDER_KEY_PEM') || $secrets.has('SANTANDER_KEY_PEM'))
-  const hasPfx = !!($os.getenv('SANTANDER_CERT_PFX') || $secrets.has('SANTANDER_CERT_PFX'))
-
-  let certType = 'Nenhum'
-  if (hasPfx) certType = 'PFX/PKCS12'
-  else if (hasCertPem) certType = 'PEM'
+  const config = loadConfig(e, environment)
 
   const secretsConfigured = {
-    client_secret_present: hasClientSecret,
-    certificate_present: hasCertPem || hasPfx,
-    private_key_present: hasKeyPem || hasPfx,
-    type: certType,
-    gateway_token_present: !!(
-      $os.getenv('SANTANDER_GATEWAY_TOKEN') || $secrets.has('SANTANDER_GATEWAY_TOKEN')
-    ),
+    // Em produção as credenciais bancárias estão no Worker — nunca no Skip
+    client_secret_present: !isProd && hasSecret('SANTANDER_CLIENT_SECRET'),
+    certificate_present:
+      !isProd && (hasSecret('SANTANDER_CERT_PEM') || hasSecret('SANTANDER_CERT_PFX')),
+    private_key_present:
+      !isProd && (hasSecret('SANTANDER_KEY_PEM') || hasSecret('SANTANDER_CERT_PFX')),
+    type: isProd
+      ? 'Gerenciado pelo Cloudflare Worker'
+      : hasSecret('SANTANDER_CERT_PFX')
+        ? 'PFX/PKCS12'
+        : hasSecret('SANTANDER_CERT_PEM')
+          ? 'PEM'
+          : 'Nenhum',
+    gateway_token_present: hasSecret('SANTANDER_GATEWAY_TOKEN'),
   }
 
-  const mtlsCapability = {
-    supported_by_runtime: false,
-    reason:
-      '$http no PocketBase JS runtime suporta requests HTTP/HTTPS padrão com validação TLS. Suporte a handshake mTLS direto com certificado de cliente exige opções tlsConfig no transporte Go ou intermediário proxy seguro.',
-  }
-
+  // Último teste via gateway DESTE ambiente (log com environment desta linha)
   let lastGatewayTest = null
   try {
     const gwLogs = e.app.findRecordsByFilter(
       'integration_logs',
-      "service = 'santander' && operation = 'gateway_test'",
+      "service = 'santander' && operation = 'gateway_test' && environment = '" + environment + "'",
       '-created',
       1,
       0,
@@ -64,17 +119,20 @@ routerAdd('GET', '/backend/v1/santander/status', (e) => {
     }
   } catch (_) {}
 
+  const hasGatewayUrl = !!(config && (config.getString('gateway_url') || '').trim())
+
   return e.json(200, {
-    environment: 'sandbox',
-    gateway_last_test: lastGatewayTest,
-    production_blocked: true,
-    production_block_reason:
-      'Ambiente de Produção Santander bloqueado na versão 0.0.1 por conformidade e segurança.',
+    environment: environment,
+    environment_label: envLabel,
+    production_blocked: false, // v0.0.12: consulta de boletos reais liberada em Produção
     config: config
       ? {
           id: config.id,
           name: config.getString('name'),
-          client_id: config.getString('client_id'),
+          environment: environment,
+          environment_label: envLabel,
+          client_id: isProd ? '' : config.getString('client_id'),
+          client_id_managed_by_worker: isProd,
           beneficiary_code: config.getString('beneficiary_code'),
           gateway_url: config.getString('gateway_url') || '',
           is_active: config.getBool('is_active'),
@@ -88,14 +146,20 @@ routerAdd('GET', '/backend/v1/santander/status', (e) => {
           ),
         }
       : null,
+    ready_for_test: isProd
+      ? hasGatewayUrl
+      : !!(config && (config.getString('client_id') || '').trim()),
     backend_secrets: secretsConfigured,
-    mtls_spike: mtlsCapability,
+    mtls_spike: {
+      supported_by_runtime: false,
+      reason:
+        'O mTLS com certificado ICP-Brasil é executado pelo gateway Cloudflare Worker (binding MTLS_CERT), não pelo backend Skip.',
+    },
   })
 })
 
-/**
- * 2. POST /backend/v1/santander/save-config
- */
+// ---------- 2. POST /backend/v1/santander/save-config ----------
+
 routerAdd('POST', '/backend/v1/santander/save-config', (e) => {
   const auth = e.auth
   if (!auth || !auth.id) {
@@ -103,391 +167,413 @@ routerAdd('POST', '/backend/v1/santander/save-config', (e) => {
   }
 
   const data = e.requestInfo().body || {}
+  const environment =
+    String(data.environment || 'sandbox') === 'production' ? 'production' : 'sandbox'
+  const isProd = environment === 'production'
+  const envLabel = isProd ? 'Produção' : 'Sandbox'
+
   const clientId = (data.client_id || '').trim()
   const beneficiaryCode = (data.beneficiary_code || '').trim()
-  const name = (data.name || 'Santander Sandbox').trim()
+  const name = (data.name || (isProd ? 'Santander Produção' : 'Santander Sandbox')).trim()
   const gatewayUrl =
     data.gateway_url === undefined ? undefined : String(data.gateway_url || '').trim()
-  if (gatewayUrl && !/^https:\/\/\S+$/.test(gatewayUrl)) {
+
+  if (gatewayUrl && !/^https:\/\/\S+$/i.test(normalizeGatewayUrl(gatewayUrl))) {
     throw new BadRequestError('A URL do gateway deve começar com https://')
   }
 
-  let config = null
-  try {
-    config = e.app.findFirstRecordByFilter('santander_configs', "environment = 'sandbox'")
-  } catch (_) {
+  let config = loadConfig(e, environment)
+  if (!config) {
     const col = e.app.findCollectionByNameOrId('santander_configs')
     config = new Record(col)
-    config.set('environment', 'sandbox')
+    config.set('environment', environment)
   }
 
   config.set('name', name)
-  config.set('client_id', clientId)
-  config.set('beneficiary_code', beneficiaryCode)
+  if (isProd) {
+    config.set('client_id', '') // Client ID bancário de produção vive só no Worker
+  } else {
+    config.set('client_id', clientId)
+  }
+  if (beneficiaryCode) {
+    if (!/^\d{1,9}$/.test(beneficiaryCode)) {
+      throw new BadRequestError(
+        'Código do convênio inválido: use somente dígitos (até 9 posições).',
+      )
+    }
+    config.set('beneficiary_code', beneficiaryCode)
+  }
   config.set('is_active', true)
-  if (gatewayUrl !== undefined) config.set('gateway_url', gatewayUrl)
+  if (gatewayUrl !== undefined) config.set('gateway_url', normalizeGatewayUrl(gatewayUrl))
   e.app.save(config)
 
-  try {
-    const logsCol = e.app.findCollectionByNameOrId('integration_logs')
-    const log = new Record(logsCol)
-    log.set('service', 'santander')
-    log.set('operation', 'save_config')
-    log.set('environment', 'sandbox')
-    log.set('status', 'success')
-    log.set('http_status', 200)
-    log.set('duration_ms', 0)
-    log.set('summary', 'Configurações Santander Sandbox atualizadas')
-    log.set('user_email', auth.email || 'admin')
-    log.set('details', JSON.stringify({ client_id: clientId, beneficiary_code: beneficiaryCode }))
-    e.app.save(log)
-  } catch (err) {
-    console.error('Erro ao gravar log save_config:', err)
-  }
+  logOperation(e, auth, {
+    environment: environment,
+    operation: 'save_config',
+    status: 'success',
+    http_status: 200,
+    summary: 'Configurações Santander ' + envLabel + ' atualizadas',
+    details: {
+      beneficiary_code: config.getString('beneficiary_code'),
+      gateway_url_configured: !!(config.getString('gateway_url') || '').trim(),
+      client_id_managed_by_worker: isProd,
+    },
+  })
 
   return e.json(200, {
     success: true,
-    message: 'Configurações salvas com sucesso no banco de dados.',
+    message: 'Configurações de ' + envLabel + ' salvas com sucesso.',
     config: {
       id: config.id,
       name: config.getString('name'),
-      client_id: config.getString('client_id'),
+      environment: environment,
+      client_id: isProd ? '' : config.getString('client_id'),
+      client_id_managed_by_worker: isProd,
       beneficiary_code: config.getString('beneficiary_code'),
-      environment: 'sandbox',
+      gateway_url: config.getString('gateway_url') || '',
     },
   })
 })
 
-/**
- * 3. POST /backend/v1/santander/token
- */
+// ---------- 3. POST /backend/v1/santander/token ----------
+// Solicita um token AO WORKER, na rota do ambiente. Em Produção o backend
+// não precisa de credenciais bancárias: o Worker injeta os secrets dele.
+
 routerAdd('POST', '/backend/v1/santander/token', (e) => {
   const auth = e.auth
   if (!auth || !auth.id) {
     throw new ForbiddenError('Acesso restrito a administradores autenticados.')
   }
 
-  const startTime = Date.now()
+  const started = Date.now()
+  const data = e.requestInfo().body || {}
+  const environment =
+    String(data.environment || 'sandbox') === 'production' ? 'production' : 'sandbox'
+  const isProd = environment === 'production'
+  const envLabel = isProd ? 'Produção' : 'Sandbox'
 
-  let config = null
-  try {
-    config = e.app.findFirstRecordByFilter('santander_configs', "environment = 'sandbox'")
-  } catch (_) {}
-
-  const clientId = config ? config.getString('client_id') : ''
-  const clientSecret =
-    $os.getenv('SANTANDER_CLIENT_SECRET') ||
-    ($secrets.has('SANTANDER_CLIENT_SECRET') ? $secrets.get('SANTANDER_CLIENT_SECRET') : '')
-
-  if (!clientId) {
-    throw new BadRequestError('Client ID não configurado no painel Santander.')
+  const config = loadConfig(e, environment)
+  if (!config) {
+    throw new BadRequestError('Configuração Santander ' + envLabel + ' não encontrada.')
   }
 
-  // Se não tem Client Secret cadastrado no cofre
-  if (!clientSecret) {
-    const duration = Date.now() - startTime
-    const errSummary =
-      'Client Secret Santander não encontrado no cofre do backend (SANTANDER_CLIENT_SECRET).'
-    if (config) {
-      config.set('last_connection_status', 'error')
-      config.set('last_connection_at', new Date().toISOString())
-      config.set('last_connection_message', errSummary)
-      e.app.save(config)
-    }
-
+  if (isProd) {
+    // Produção: autenticação SEMPRE via gateway (credenciais no Worker)
+    const gwUrl = gatewayRoute(config, environment, '/auth/token')
     try {
-      const logsCol = e.app.findCollectionByNameOrId('integration_logs')
-      const log = new Record(logsCol)
-      log.set('service', 'santander')
-      log.set('operation', 'request_token')
-      log.set('environment', 'sandbox')
-      log.set('status', 'error')
-      log.set('http_status', 400)
-      log.set('duration_ms', duration)
-      log.set('summary', 'Falha ao solicitar Access Token: Secret ausente')
-      log.set('user_email', auth.email || 'admin')
-      log.set('error_message', errSummary)
-      e.app.save(log)
-    } catch (_) {}
-
-    return e.json(400, {
-      success: false,
-      error_code: 'MISSING_CLIENT_SECRET',
-      message: errSummary,
-      resolution:
-        'Configure a variável segura SANTANDER_CLIENT_SECRET nas configurações de ambiente do backend Skip Cloud.',
-    })
-  }
-
-  // Chamada real HTTPS ao Santander Sandbox
-  const tokenUrl = 'https://trust-sandbox.api.santander.com.br/auth/oauth/v2/token'
-  const bodyParams =
-    'client_id=' +
-    encodeURIComponent(clientId) +
-    '&client_secret=' +
-    encodeURIComponent(clientSecret) +
-    '&grant_type=client_credentials'
-
-  let httpResponse = null
-  let callError = null
-
-  try {
-    httpResponse = $http.send({
-      url: tokenUrl,
-      method: 'POST',
-      body: bodyParams,
-      headers: {
-        'Content-Type': 'application/x-www-form-urlencoded',
-        Accept: 'application/json',
-      },
-      timeout: 25,
-    })
-  } catch (err) {
-    callError = err
-  }
-
-  const duration = Date.now() - startTime
-
-  // Se falhou no handshake mTLS ou rede
-  if (callError || !httpResponse) {
-    const errorMsg = callError ? callError.toString() : 'Nenhuma resposta recebida do Santander'
-    const explanation =
-      'A conexão HTTPS direta com o Santander Sandbox requer autenticação mTLS (certificado digital de cliente ICP-Brasil no handshake). Detalhes do erro no transporte: ' +
-      errorMsg
-
-    if (config) {
-      config.set('last_connection_status', 'error')
-      config.set('last_connection_at', new Date().toISOString())
+      const res = $http.send({
+        url: gwUrl,
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: 'Bearer ' + ($os.getenv('SANTANDER_GATEWAY_TOKEN') || ''),
+        },
+        timeout: 30,
+      })
+      const duration = Date.now() - started
+      let body = {}
+      try {
+        body = res.json
+      } catch (_) {}
+      const ok = res.statusCode === 200 && body.access_token
+      config.set('token_expires_at', body.expires_at || '')
+      config.set('last_connection_status', ok ? 'success' : 'error')
+      config.set('last_connection_at', new Date().toISOString().replace('T', ' '))
       config.set(
         'last_connection_message',
-        'Erro mTLS Santander Sandbox: ' + errorMsg.substring(0, 180),
+        ok
+          ? 'Token ' + envLabel + ' obtido via gateway.'
+          : 'Falha ao obter token ' + envLabel + ' via gateway.',
       )
       e.app.save(config)
+      logOperation(e, auth, {
+        environment: environment,
+        operation: 'token',
+        status: ok ? 'success' : 'error',
+        http_status: res.statusCode,
+        duration_ms: duration,
+        summary: ok
+          ? 'Token de produção obtido via Cloudflare Worker'
+          : 'Falha HTTP ' + res.statusCode + ' ao obter token de produção',
+        details: { gateway_url: gwUrl, error_stage: body.error_stage || null },
+      })
+      return e.json(ok ? 200 : 502, {
+        success: ok,
+        message: ok
+          ? 'Token de ' + envLabel + ' obtido via gateway.'
+          : 'Falha ao obter token via gateway.',
+        expires_at: body.expires_at || null,
+        expires_in: body.expires_in || null,
+        http_status: res.statusCode,
+        duration_ms: duration,
+        endpoint: gwUrl,
+      })
+    } catch (err) {
+      const duration = Date.now() - started
+      logOperation(e, auth, {
+        environment: environment,
+        operation: 'token',
+        status: 'error',
+        http_status: 0,
+        duration_ms: duration,
+        summary: 'Erro de rede ao chamar o gateway (' + envLabel + '): ' + err,
+        details: { gateway_url: gwUrl },
+      })
+      return e.json(502, {
+        success: false,
+        message: 'Erro de rede ao chamar o gateway.',
+        http_status: 0,
+        duration_ms: duration,
+        endpoint: gwUrl,
+      })
     }
+  }
 
+  // Sandbox: fluxo direto ao Santander (mantém comportamento homologado)
+  const clientId = config.getString('client_id')
+  const clientSecret = $os.getenv('SANTANDER_CLIENT_SECRET') || ''
+  if (!clientId || !clientSecret) {
+    throw new BadRequestError(
+      'Client ID ou Client Secret do Sandbox não configurados no backend Skip.',
+    )
+  }
+  const basic = 'Basic ' + clientId + ':' + clientSecret
+  try {
+    const res = $http.send({
+      url: 'https://trust-sandbox.api.santander.com.br/auth/oauth/v2/token',
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        Authorization: basic,
+      },
+      body: 'grant_type=client_credentials&scope=cobranca',
+      timeout: 30,
+    })
+    const duration = Date.now() - started
+    let body = {}
     try {
-      const logsCol = e.app.findCollectionByNameOrId('integration_logs')
-      const log = new Record(logsCol)
-      log.set('service', 'santander')
-      log.set('operation', 'request_token')
-      log.set('environment', 'sandbox')
-      log.set('status', 'error')
-      log.set('http_status', 502)
-      log.set('duration_ms', duration)
-      log.set('summary', 'Falha de handshake mTLS com Santander Sandbox')
-      log.set('user_email', auth.email || 'admin')
-      log.set('error_message', errorMsg)
-      log.set(
-        'details',
-        JSON.stringify({
-          endpoint: tokenUrl,
-          client_id: clientId,
-          reason: 'mTLS handshake failure',
-        }),
-      )
-      e.app.save(log)
+      body = res.json
     } catch (_) {}
-
+    const ok = res.statusCode === 200 && body.access_token
+    config.set(
+      'token_expires_at',
+      body.expires_at ? new Date(Date.now() + (body.expires_in || 0) * 1000).toISOString() : '',
+    )
+    config.set('last_connection_status', ok ? 'success' : 'error')
+    config.set('last_connection_at', new Date().toISOString().replace('T', ' '))
+    config.set(
+      'last_connection_message',
+      ok ? 'Token Sandbox obtido.' : 'Falha ao obter token Sandbox.',
+    )
+    e.app.save(config)
+    logOperation(e, auth, {
+      environment: environment,
+      operation: 'token',
+      status: ok ? 'success' : 'error',
+      http_status: res.statusCode,
+      duration_ms: duration,
+      summary: ok
+        ? 'Token do Sandbox obtido diretamente'
+        : 'Falha HTTP ' + res.statusCode + ' ao obter token Sandbox',
+      details: { flow: 'direct-sandbox' },
+    })
+    return e.json(ok ? 200 : 502, {
+      success: ok,
+      message: ok ? 'Token do Sandbox obtido.' : 'Falha ao obter token do Sandbox.',
+      expires_in: body.expires_in || null,
+      expires_at: config.getString('token_expires_at') || null,
+      http_status: res.statusCode,
+      duration_ms: duration,
+      endpoint: 'https://trust-sandbox.api.santander.com.br/auth/oauth/v2/token',
+    })
+  } catch (err) {
+    const duration = Date.now() - started
+    logOperation(e, auth, {
+      environment: environment,
+      operation: 'token',
+      status: 'error',
+      http_status: 0,
+      duration_ms: duration,
+      summary: 'Erro de rede no token direto do Sandbox: ' + err,
+      details: {},
+    })
     return e.json(502, {
       success: false,
-      error_code: 'SANTANDER_MTLS_FAILED',
-      message: 'Falha no handshake mTLS com o Santander Sandbox.',
-      technical_details: explanation,
-      resolution:
-        'Conforme a especificação, a API Santander exige mTLS com certificado ICP-Brasil. O ponto de integração está isolado e registrado no log. Requer certificado carregado ou gateway mTLS intermediário dedicado para o túnel bancário.',
-      endpoint: tokenUrl,
-      duration_ms: duration,
-    })
-  }
-
-  const statusCode = httpResponse.statusCode
-  const rawBody = httpResponse.raw || ''
-
-  let parsedBody = {}
-  try {
-    parsedBody = JSON.parse(rawBody)
-  } catch (_) {
-    parsedBody = { raw_summary: rawBody.substring(0, 300) }
-  }
-
-  if (statusCode >= 200 && statusCode < 300 && parsedBody && parsedBody.access_token) {
-    const expiresIn = Number(parsedBody.expires_in) || 900
-    const expiresAt = new Date(Date.now() + expiresIn * 1000).toISOString()
-
-    if (config) {
-      config.set('token_expires_at', expiresAt)
-      config.set('token_cached', 'VALID')
-      config.set('last_connection_status', 'success')
-      config.set('last_connection_at', new Date().toISOString())
-      config.set('last_connection_message', 'Token obtido com sucesso. Válido até ' + expiresAt)
-      e.app.save(config)
-    }
-
-    try {
-      const logsCol = e.app.findCollectionByNameOrId('integration_logs')
-      const log = new Record(logsCol)
-      log.set('service', 'santander')
-      log.set('operation', 'request_token')
-      log.set('environment', 'sandbox')
-      log.set('status', 'success')
-      log.set('http_status', statusCode)
-      log.set('duration_ms', duration)
-      log.set('summary', 'Access Token Santander Sandbox obtido com sucesso')
-      log.set('user_email', auth.email || 'admin')
-      log.set(
-        'details',
-        JSON.stringify({
-          expires_in: expiresIn,
-          expires_at: expiresAt,
-          token_type: parsedBody.token_type,
-        }),
-      )
-      e.app.save(log)
-    } catch (_) {}
-
-    return e.json(200, {
-      success: true,
-      message: 'Access Token obtido com sucesso no Santander Sandbox.',
-      expires_in: expiresIn,
-      expires_at: expiresAt,
-      token_type: parsedBody.token_type || 'Bearer',
-      sanitized_token:
-        parsedBody.access_token.substring(0, 8) + '...' + parsedBody.access_token.slice(-4),
-      duration_ms: duration,
-    })
-  } else {
-    const errMessage =
-      (parsedBody && (parsedBody.error_description || parsedBody.error || parsedBody.message)) ||
-      'Erro HTTP ' + statusCode + ' retornado pelo Santander'
-
-    if (config) {
-      config.set('last_connection_status', 'error')
-      config.set('last_connection_at', new Date().toISOString())
-      config.set('last_connection_message', String(errMessage).substring(0, 180))
-      e.app.save(config)
-    }
-
-    try {
-      const logsCol = e.app.findCollectionByNameOrId('integration_logs')
-      const log = new Record(logsCol)
-      log.set('service', 'santander')
-      log.set('operation', 'request_token')
-      log.set('environment', 'sandbox')
-      log.set('status', 'error')
-      log.set('http_status', statusCode)
-      log.set('duration_ms', duration)
-      log.set('summary', 'Santander Sandbox rejeitou autenticação')
-      log.set('user_email', auth.email || 'admin')
-      log.set('error_message', String(errMessage))
-      e.app.save(log)
-    } catch (_) {}
-
-    return e.json(statusCode || 400, {
-      success: false,
-      error_code: 'SANTANDER_AUTH_REJECTED',
-      http_status: statusCode,
-      message: 'O servidor Santander Sandbox retornou um erro na autenticação.',
-      details: parsedBody,
+      message: 'Erro de rede ao obter token do Sandbox.',
+      http_status: 0,
       duration_ms: duration,
     })
   }
 })
 
-/**
- * 4. POST /backend/v1/santander/test-connection
- */
+// ---------- 4. POST /backend/v1/santander/test-connection ----------
+
 routerAdd('POST', '/backend/v1/santander/test-connection', (e) => {
   const auth = e.auth
   if (!auth || !auth.id) {
     throw new ForbiddenError('Acesso restrito a administradores autenticados.')
   }
 
-  const startTime = Date.now()
+  const started = Date.now()
+  const data = e.requestInfo().body || {}
+  const environment =
+    String(data.environment || 'sandbox') === 'production' ? 'production' : 'sandbox'
+  const isProd = environment === 'production'
+  const envLabel = isProd ? 'Produção' : 'Sandbox'
 
-  let config = null
-  try {
-    config = e.app.findFirstRecordByFilter('santander_configs', "environment = 'sandbox'")
-  } catch (_) {}
-
-  const clientId = config ? config.getString('client_id') : ''
-  const hasClientSecret = !!(
-    $os.getenv('SANTANDER_CLIENT_SECRET') || $secrets.has('SANTANDER_CLIENT_SECRET')
-  )
-
-  if (!clientId) {
-    return e.json(400, {
-      success: false,
-      message: 'Configure primeiro o Client ID no painel antes de testar a conexão.',
-    })
+  const config = loadConfig(e, environment)
+  if (!config) {
+    throw new BadRequestError('Configuração Santander ' + envLabel + ' não encontrada.')
   }
 
-  const testUrl = 'https://trust-sandbox.api.santander.com.br/auth/oauth/v2/token'
-  let callResult = null
-  let testError = null
+  const host = 'trust-open.api.santander.com.br'
+  const gwUrl = gatewayRoute(config, environment, '/auth/token')
 
+  if (isProd) {
+    // Produção: teste = autenticação na rota /production/auth/token do Worker
+    try {
+      const res = $http.send({
+        url: gwUrl,
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: 'Bearer ' + ($os.getenv('SANTANDER_GATEWAY_TOKEN') + ''),
+        },
+        timeout: 30,
+      })
+      const duration = Date.now() - started
+      let body = {}
+      try {
+        body = res.json
+      } catch (_) {}
+      const ok = res.statusCode === 200 && !!body.access_token
+      config.set('last_connection_status', ok ? 'success' : 'error')
+      config.set('last_connection_at', new Date().toISOString().replace('T', ' '))
+      config.set(
+        'last_connection_message',
+        ok
+          ? 'Conexão de Produção via gateway OK.'
+          : 'Falha HTTP ' + res.statusCode + ' na rota de produção do gateway.',
+      )
+      if (body.expires_at) config.set('token_expires_at', body.expires_at)
+      e.app.save(config)
+      logOperation(e, auth, {
+        environment: environment,
+        operation: 'test_connection',
+        status: ok ? 'success' : 'error',
+        http_status: res.statusCode,
+        duration_ms: duration,
+        summary: ok
+          ? 'Teste de conexão Produção OK via gateway'
+          : 'Teste de conexão Produção falhou (HTTP ' + res.statusCode + ')',
+        details: { gateway_url: gwUrl },
+      })
+      return e.json(200, {
+        success: ok,
+        reachable: res.statusCode > 0,
+        http_status: res.statusCode,
+        host: host,
+        duration_ms: duration,
+        client_secret_configured: true, // gerenciado pelo Worker
+        message: ok
+          ? 'Conexão com o Santander Produção estabelecida via gateway.'
+          : 'Falha na autenticação de Produção via gateway (HTTP ' + res.statusCode + ').',
+      })
+    } catch (err) {
+      const duration = Date.now() - started
+      logOperation(e, auth, {
+        environment: environment,
+        operation: 'test_connection',
+        status: 'error',
+        http_status: 0,
+        duration_ms: duration,
+        summary: 'Erro de rede no teste Produção: ' + err,
+        details: { gateway_url: gwUrl },
+      })
+      return e.json(200, {
+        success: false,
+        reachable: false,
+        http_status: 0,
+        host: host,
+        duration_ms: duration,
+        client_secret_configured: true,
+        message: 'Erro de rede ao chamar o gateway de Produção.',
+      })
+    }
+  }
+
+  // Sandbox: mantém o teste direto homologado (sem credencial no Worker)
+  const clientId = config.getString('client_id')
+  const clientSecret = $os.getenv('SANTANDER_CLIENT_SECRET') || ''
+  const clientSecretConfigured = !!(clientId && clientSecret)
   try {
-    callResult = $http.send({
-      url: testUrl,
-      method: 'GET',
+    const res = $http.send({
+      url: 'https://trust-sandbox.api.santander.com.br/auth/oauth/v2/token',
+      method: 'POST',
       headers: {
-        Accept: 'application/json',
+        'Content-Type': 'application/x-www-form-urlencoded',
+        Authorization: 'Basic ' + clientId + ':' + clientSecret,
       },
-      timeout: 10,
+      body: 'grant_type=client_credentials&scope=cobranca',
+      timeout: 20,
+    })
+    const duration = Date.now() - started
+    const ok = res.statusCode === 200
+    let body = {}
+    try {
+      body = res.json
+    } catch (_) {}
+    if (ok && body.expires_in) {
+      config.set('token_expires_at', new Date(Date.now() + body.expires_in * 1000).toISOString())
+    }
+    config.set('last_connection_status', ok ? 'success' : 'error')
+    config.set('last_connection_at', new Date().toISOString().replace('T', ' '))
+    config.set(
+      'last_connection_message',
+      ok ? 'Conexão Sandbox OK.' : 'Falha HTTP ' + res.statusCode + ' no teste Sandbox.',
+    )
+    e.app.save(config)
+    logOperation(e, auth, {
+      environment: environment,
+      operation: 'test_connection',
+      status: ok ? 'success' : 'error',
+      http_status: res.statusCode,
+      duration_ms: duration,
+      summary: ok
+        ? 'Teste de conexão Sandbox OK'
+        : 'Teste de conexão Sandbox falhou (HTTP ' + res.statusCode + ')',
+      details: { flow: 'direct-sandbox' },
+    })
+    return e.json(200, {
+      success: ok,
+      reachable: true,
+      http_status: res.statusCode,
+      host: 'trust-sandbox.api.santander.com.br',
+      duration_ms: duration,
+      client_secret_configured: clientSecretConfigured,
+      message: ok
+        ? 'Conexão com o Sandbox estabelecida.'
+        : 'Falha de autenticação no Sandbox (HTTP ' + res.statusCode + ').',
     })
   } catch (err) {
-    testError = err
+    const duration = Date.now() - started
+    logOperation(e, auth, {
+      environment: environment,
+      operation: 'test-connection',
+      status: 'error',
+      http_status: 0,
+      duration_ms: duration,
+      summary: 'Erro de rede no teste Sandbox: ' + err,
+      details: {},
+    })
+    return e.json(200, {
+      success: false,
+      reachable: false,
+      http_status: 0,
+      host: 'trust-sandbox.api.santander.com.br',
+      duration_ms: duration,
+      client_secret_configured: clientSecretConfigured,
+      message: 'Erro de rede ao testar o Sandbox.',
+    })
   }
-
-  const duration = Date.now() - startTime
-  const isReachable = callResult && callResult.statusCode > 0
-  const summary = isReachable
-    ? 'Host Santander Sandbox alcançado (HTTP ' + callResult.statusCode + ')'
-    : 'Host Santander Sandbox inalcançável: ' + (testError ? testError.toString() : 'Erro de rede')
-
-  if (config) {
-    config.set('last_connection_at', new Date().toISOString())
-    config.set('last_connection_status', isReachable ? 'pending' : 'error')
-    config.set('last_connection_message', summary)
-    e.app.save(config)
-  }
-
-  try {
-    const logsCol = e.app.findCollectionByNameOrId('integration_logs')
-    const log = new Record(logsCol)
-    log.set('service', 'santander')
-    log.set('operation', 'test_connection')
-    log.set('environment', 'sandbox')
-    log.set('status', isReachable ? 'info' : 'error')
-    log.set('http_status', callResult ? callResult.statusCode : 0)
-    log.set('duration_ms', duration)
-    log.set('summary', summary)
-    log.set('user_email', auth.email || 'admin')
-    if (testError) log.set('error_message', testError.toString())
-    log.set(
-      'details',
-      JSON.stringify({
-        host: 'trust-sandbox.api.santander.com.br',
-        client_secret_configured: hasClientSecret,
-        http_code: callResult ? callResult.statusCode : null,
-      }),
-    )
-    e.app.save(log)
-  } catch (_) {}
-
-  return e.json(200, {
-    success: isReachable,
-    reachable: isReachable,
-    http_status: callResult ? callResult.statusCode : 0,
-    host: 'trust-sandbox.api.santander.com.br',
-    duration_ms: duration,
-    client_secret_configured: hasClientSecret,
-    message: summary,
-    notes: 'A resposta confirma que o DNS e a rota de rede para o ambiente Sandbox estão ativos.',
-  })
 })
-
-/**
- * 5. POST /backend/v1/santander/consult-bill
- *    Implementada em pocketbase/hooks/santander_consult_bill.pb.js (ETAPA 03.1):
- *    consulta via gateway Cloudflare Worker mTLS, não mais via chamada direta.
- */

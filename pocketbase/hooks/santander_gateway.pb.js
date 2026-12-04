@@ -69,10 +69,14 @@ routerAdd('POST', '/backend/v1/santander/gateway-test', (e) => {
     })
   }
 
-  const gatewayHost = gatewayUrl.split('/')[2] || 'gateway'
+  // Normaliza a URL: remove sufixo de rota salvo por engano (/auth/token, /bills…)
+  // e barra final — evita caminhos duplicados do tipo /auth/token/auth/token (404).
+  const gatewayBase = gatewayUrl
+    .replace(/\/+$/, '')
+    .replace(/\/(production\/)?(auth\/token|bills)$/i, '')
+  const gatewayHost = gatewayBase.split('/')[2] || 'gateway'
   const gatewayEndpoint =
-    gatewayUrl.replace(/\/+$/, '') +
-    (environment === 'production' ? '/production/auth/token' : '/auth/token')
+    gatewayBase + (environment === 'production' ? '/production/auth/token' : '/auth/token')
 
   let callResult = null
   let callError = null

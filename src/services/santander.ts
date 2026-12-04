@@ -24,9 +24,11 @@ export interface GatewayLastTest {
 
 export interface SantanderStatusResponse {
   environment: 'sandbox' | 'production'
+  environment_label?: string
   production_blocked: boolean
-  production_block_reason: string
-  config: SantanderConfigData | null
+  production_block_reason?: string
+  ready_for_test?: boolean
+  config: (SantanderConfigData & { client_id_managed_by_worker?: boolean }) | null
   backend_secrets: {
     client_secret_present: boolean
     certificate_present: boolean
@@ -143,10 +145,13 @@ async function authFetch<T>(endpoint: string, options: RequestInit = {}): Promis
   return data as T
 }
 
-export async function getSantanderStatus(): Promise<SantanderStatusResponse> {
-  return authFetch<SantanderStatusResponse>('/backend/v1/santander/status', {
-    method: 'GET',
-  })
+export async function getSantanderStatus(
+  environment: SantanderEnvironment = 'sandbox',
+): Promise<SantanderStatusResponse> {
+  return authFetch<SantanderStatusResponse>(
+    `/backend/v1/santander/status?environment=${environment}`,
+    { method: 'GET' },
+  )
 }
 
 export async function saveSantanderConfig(data: {
@@ -154,6 +159,7 @@ export async function saveSantanderConfig(data: {
   beneficiary_code: string
   name?: string
   gateway_url?: string
+  environment?: SantanderEnvironment
 }): Promise<{ success: boolean; message: string; config?: SantanderConfigData }> {
   return authFetch('/backend/v1/santander/save-config', {
     method: 'POST',
@@ -161,9 +167,12 @@ export async function saveSantanderConfig(data: {
   })
 }
 
-export async function testSantanderConnection(): Promise<TestConnectionResponse> {
+export async function testSantanderConnection(
+  environment: SantanderEnvironment = 'sandbox',
+): Promise<TestConnectionResponse> {
   return authFetch<TestConnectionResponse>('/backend/v1/santander/test-connection', {
     method: 'POST',
+    body: JSON.stringify({ environment }),
   })
 }
 
@@ -192,9 +201,12 @@ export async function testSantanderGateway(
   })
 }
 
-export async function requestSantanderToken(): Promise<TokenResponse> {
+export async function requestSantanderToken(
+  environment: SantanderEnvironment = 'sandbox',
+): Promise<TokenResponse> {
   return authFetch<TokenResponse>('/backend/v1/santander/token', {
     method: 'POST',
+    body: JSON.stringify({ environment }),
   })
 }
 
