@@ -308,6 +308,39 @@ export function consultSantanderBillDetail(params: {
   })
 }
 
+/** Resposta do hook do PDF (ETAPA 06 — POST /backend/v1/santander/bill-pdf). */
+export interface BillPdfResponse {
+  success: boolean
+  /** Mensagem sanitizada do hook (erro) — nunca traz token/credencial. */
+  message?: string
+  error_code?: string | null
+  environment?: SantanderEnvironment
+  query?: {
+    bank_number_sent: string
+    beneficiary_code: string
+    /** BillIdPDF = BankNumber.BeneficiaryCode (ordem invertida vs. consulta detalhada). */
+    bill_id_pdf: string
+    payer_document_original: string | null
+    payer_document_normalized: string | null
+    payer_document_kind: 'CPF' | 'CNPJ' | null
+  }
+  pdf?: {
+    /** Link oficial validado no Worker (https + domínio santander.com.br). */
+    link: string
+    link_host: string | null
+    generated_at: string | null
+  }
+  gateway?: {
+    http_status: number | null
+    elapsed_ms: number | null
+    error_stage?: string
+    upstream_message?: string | null
+    trace_id?: string | null
+  }
+  technical_details?: string | null
+  duration_ms?: number
+}
+
 /** Resultado combinado simples+detalhado (v0.0.14 — tela única de consulta). */
 export interface BillCompleteResult {
   simple: BillConsultResponse | null
@@ -396,4 +429,24 @@ export async function consultBillComplete(params: {
     detail_warning: detailWarning,
     detail_error_code: detail?.error_code || null,
   }
+}
+
+/**
+ * ETAPA 06 (v0.0.18) — POST /backend/v1/santander/bill-pdf.
+ * Solicita a segunda via OFICIAL em PDF do Santander (POST /bills/{bill_id}/
+ * bank_slips) usando os dados JÁ recuperados na consulta completa — sem
+ * redigitar CNPJ ou Nosso Número. O hook compõe o BillIdPDF
+ * (BankNumber.BeneficiaryCode), chama o Worker mTLS e devolve o link oficial
+ * validado (https + domínio santander.com.br); o PDF nunca é reconstruído aqui.
+ */
+export function requestBillPdf(payload: {
+  environment: SantanderEnvironment
+  bank_number: string
+  beneficiary_code?: string
+  payer_document_number?: string
+}) {
+  return request<BillPdfResponse>('/backend/v1/santander/bill-pdf', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })
 }

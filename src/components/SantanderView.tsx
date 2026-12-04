@@ -16,6 +16,9 @@ import {
   Info,
   Copy,
   Check,
+  FileText,
+  Download,
+  ExternalLink,
 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
@@ -37,10 +40,12 @@ import {
   testSantanderGateway,
   GatewayTestResponse,
   consultBillComplete,
+  requestBillPdf,
   SantanderStatusResponse,
   BillConsultResponse,
   BillDetailResponse,
   BillCompleteResult,
+  BillPdfResponse,
   SantanderEnvironment,
 } from '@/services/santander'
 import { toast } from 'sonner'
@@ -91,8 +96,31 @@ const billSchema = z.object({
 
 type BillFormValues = z.infer<typeof billSchema>
 
-/** Versão exibida nas telas (v0.0.17 — tela única de consulta completa de boleto). */
-const APP_VERSION = '0.0.17'
+/** Versão exibida nas telas (v0.0.18 — Etapa 06: segunda via oficial em PDF). */
+const APP_VERSION = '0.0.18'
+
+/** Valor monetário no formato brasileiro (ex.: 332.55 → "R$ 332,55"). */
+function formatBRL(value: string | number | null | undefined): string {
+  if (value === null || value === undefined || value === '') return ''
+  const n = typeof value === 'number' ? value : Number(String(value).replace(',', '.'))
+  if (!Number.isFinite(n)) return String(value)
+  return new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(n)
+}
+
+/**
+ * Data oficial do boleto no formato DD/MM/AAAA. A API do Santander devolve
+ * "AAAA-MM-DD" (ou com hora); o valor já formatado ou inválido é preservado.
+ */
+function formatDateBR(value: string | null | undefined): string {
+  if (!value) return ''
+  const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(value.trim())
+  if (m) return `${m[3]}/${m[2]}/${m[1]}`
+  const d = new Date(value)
+  if (!Number.isNaN(d.getTime())) {
+    return d.toLocaleDateString('pt-BR', { day: '2-digit', month: '2-digit', year: 'numeric' })
+  }
+  return value
+}
 
 export default function SantanderView() {
   const [status, setStatus] = useState<SantanderStatusResponse | null>(null)
@@ -111,6 +139,12 @@ export default function SantanderView() {
   const [completeResult, setCompleteResult] = useState<BillCompleteResult | null>(null)
   const [copiedJson, setCopiedJson] = useState(false)
   const [billIdUsed, setBillIdUsed] = useState<string | null>(null)
+
+  // ETAPA 06 (v0.0.18): PDF oficial — solicitação com os dados JÁ consultados.
+  const [pdfRequesting, setPdfRequesting] = useState(false)
+  const [pdfStatus, setPdfStatus] = useState<'idle' | 'requesting' | 'ready' | 'error'>('idle')
+  const [pdfResult, setPdfResult] = useState<BillPdfResponse | null>(null)
+  const [pdfErrorMessage, setPdfErrorMessage] = useState<string | null>(null)
 
   // v0.0.12: Produção é o ambiente padrão para administradores autorizados;
   // Sandbox permanece disponível para testes futuros.
@@ -169,6 +203,9 @@ export default function SantanderView() {
     setGatewayResult(null)
     setCompleteResult(null)
     setBillIdUsed(null)
+    setPdfStatus('idle')
+    setPdfResult(null)
+    setPdfErrorMessage(null)
   }, [environment])
 
   async function onSaveConfig(values: ConfigFormValues) {
@@ -238,6 +275,9 @@ export default function SantanderView() {
     setConsultingComplete(true)
     setCompleteResult(null)
     setBillIdUsed(null)
+    setPdfStatus('idle')
+    setPdfResult(null)
+    setPdfErrorMessage(null)
     try {
       const res = await consultBillComplete({
         environment,
@@ -275,6 +315,70 @@ export default function SantanderView() {
       toast.info('JSON copiado para a área de transferência.')
       setTimeout(() => setCopiedJson(false), 2000)
     })
+  }
+
+  /**
+   * ETAPA 06 (v0.0.18) — Solicita o PDF OFICIAL do Santander usando os dados
+   * JÁ recuperados na consulta completa (convênio, Nosso Número e documento do
+   * pagador): o usuário não redigita nada. O link retornado (validado no
+   * Worker: https + domínio santander.com.br) é usado para visualizar/baixar.
+   */
+  async function onRequestBillPdf() {
+    const sentBankNumber =
+      completeResult?.simple?.bill?.bank_number ||
+      completeResult?.simple?.query?.bank_number_sent ||
+      ''
+    if (!sentBankNumber) return
+
+    setPdfRequesting(true)
+    setPdfStatus('requesting')
+    setPdfErrorMessage(null)
+    try {
+      const res = await requestBillPdf({
+        environment,
+        bank_number: sentBankNumber,
+        beneficiary_code:
+          completeResult?.simple?.bill?.beneficiary_code ||
+          billForm.getValues('beneficiary_code') ||
+          configForm.getValues('beneficiary_code') ||
+          undefined,
+        payer_document_number: completeResult?.combined?.payer_document || undefined,
+      })
+      setPdfResult(res)
+      if (res.success && res.pdf?.link) {
+        setPdfStatus('ready')
+        toast.success('PDF oficial do boleto pronto para visualizar/baixar.')
+      } else {
+        setPdfStatus('error')
+        setPdfErrorMessage(res.message || 'Falha na solicitação do PDF.')
+        toast.error(res.message || 'Falha na solicitação do PDF.')
+      }
+    } catch {
+      setPdfStatus('error')
+      const msg = 'Falha de comunicação com o backend na solicitação do PDF.'
+      setPdfErrorMessage(msg)
+      toast.error(msg)
+    } finally {
+      setPdfRequesting(false)
+    }
+  }
+
+  function viewBillPdf() {
+    const link = pdfResult?.pdf?.link
+    if (!link) return
+    window.open(link, '_blank', 'noopener,noreferrer')
+  }
+
+  function downloadBillPdf() {
+    const link = pdfResult?.pdf?.link
+    if (!link) return
+    const a = document.createElement('a')
+    a.href = link
+    a.download = 'boleto-' + (completeResult?.simple?.bill?.bank_number || 'santander') + '.pdf'
+    a.rel = 'noopener'
+    document.body.appendChild(a)
+    a.click()
+    a.remove()
   }
 
   return (
@@ -872,12 +976,15 @@ export default function SantanderView() {
                       />
                       <BillField
                         label="Data de emissão"
-                        value={completeResult.simple.bill.issue_date}
+                        value={formatDateBR(completeResult.simple.bill.issue_date)}
                       />
-                      <BillField label="Vencimento" value={completeResult.combined.due_date} />
+                      <BillField
+                        label="Vencimento"
+                        value={formatDateBR(completeResult.combined.due_date)}
+                      />
                       <BillField
                         label="Valor nominal"
-                        value={completeResult.combined.nominal_value}
+                        value={formatBRL(completeResult.combined.nominal_value)}
                       />
                       <BillField
                         label="Situação"
@@ -889,7 +996,10 @@ export default function SantanderView() {
                             : null
                         }
                       />
-                      <BillField label="Valor pago" value={completeResult.combined.paid_value} />
+                      <BillField
+                        label="Valor pago"
+                        value={formatBRL(completeResult.combined.paid_value)}
+                      />
                       <BillField
                         label="Carteira (portfolio)"
                         value={completeResult.combined.portfolio}
@@ -988,6 +1098,117 @@ export default function SantanderView() {
                         )}
                       </pre>
                     </details>
+                  )}
+
+                  {/* ETAPA 06 (v0.0.18) — Segunda via OFICIAL em PDF (dados já consultados). */}
+                  {completeResult.simple?.success && (
+                    <div className="rounded-lg bg-[#0d0d12] border border-zinc-800 p-3 space-y-2.5">
+                      <div className="flex items-center gap-2">
+                        <FileText className="h-4 w-4 text-orange-500" aria-hidden="true" />
+                        <span className="text-xs font-medium text-white">
+                          Segunda via oficial em PDF (Etapa 06)
+                        </span>
+                        {pdfStatus === 'requesting' && (
+                          <Badge
+                            variant="outline"
+                            className="text-[10px] font-mono border-amber-600 text-amber-400 bg-amber-950/20"
+                          >
+                            Solicitando...
+                          </Badge>
+                        )}
+                        {pdfStatus === 'ready' && (
+                          <Badge
+                            variant="outline"
+                            className="text-[10px] font-mono border-emerald-600 text-emerald-400 bg-emerald-950/20"
+                          >
+                            PDF pronto
+                          </Badge>
+                        )}
+                        {pdfStatus === 'error' && (
+                          <Badge
+                            variant="outline"
+                            className="text-[10px] font-mono border-red-600 text-red-400 bg-red-950/20"
+                          >
+                            Erro
+                          </Badge>
+                        )}
+                      </div>
+
+                      {pdfStatus === 'error' && pdfErrorMessage && (
+                        <div
+                          className="p-2 rounded bg-red-950/20 border border-red-800/40 text-red-300 text-xs flex items-start gap-2"
+                          role="alert"
+                        >
+                          <AlertTriangle
+                            className="h-3.5 w-3.5 shrink-0 mt-0.5"
+                            aria-hidden="true"
+                          />
+                          <span>{pdfErrorMessage}</span>
+                        </div>
+                      )}
+                      {pdfStatus === 'ready' && pdfResult?.pdf?.link && (
+                        <p className="text-[11px] text-zinc-400 font-mono break-all">
+                          Link oficial validado ({pdfResult.pdf.link_host || 'santander.com.br'}) ·
+                          gerado em{' '}
+                          {pdfResult.pdf.generated_at
+                            ? formatDateBR(pdfResult.pdf.generated_at)
+                            : '—'}
+                        </p>
+                      )}
+                      {pdfStatus === 'idle' && (
+                        <p className="text-[11px] text-zinc-500">
+                          Use os botões abaixo para solicitar a segunda via oficial em PDF — os
+                          dados do boleto consultado são reutilizados automaticamente.
+                        </p>
+                      )}
+
+                      <div className="flex flex-wrap gap-2.5">
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          onClick={onRequestBillPdf}
+                          disabled={pdfRequesting || pdfStatus === 'ready'}
+                          className="border-zinc-700 text-zinc-200 hover:text-white hover:bg-zinc-800 text-xs h-8 gap-1.5"
+                        >
+                          {pdfRequesting ? (
+                            <>
+                              <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                              <span>Solicitando PDF...</span>
+                            </>
+                          ) : (
+                            <>
+                              <FileText className="h-3.5 w-3.5" aria-hidden="true" />
+                              <span>Solicitar PDF</span>
+                            </>
+                          )}
+                        </Button>
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          onClick={viewBillPdf}
+                          disabled={pdfStatus !== 'ready' || !pdfResult?.pdf?.link}
+                          aria-label="Visualizar o boleto em PDF em nova aba"
+                          className="border-zinc-700 text-zinc-200 hover:text-white hover:bg-zinc-800 text-xs h-8 gap-1.5"
+                        >
+                          <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
+                          <span>Visualizar Boleto PDF</span>
+                        </Button>
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          onClick={downloadBillPdf}
+                          disabled={pdfStatus !== 'ready' || !pdfResult?.pdf?.link}
+                          aria-label="Baixar o boleto em PDF"
+                          className="border-zinc-700 text-zinc-200 hover:text-white hover:bg-zinc-800 text-xs h-8 gap-1.5"
+                        >
+                          <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                          <span>Baixar Boleto PDF</span>
+                        </Button>
+                      </div>
+                    </div>
                   )}
 
                   <div className="relative rounded-lg bg-[#08080b] border border-zinc-800 p-3 overflow-x-auto max-h-96">

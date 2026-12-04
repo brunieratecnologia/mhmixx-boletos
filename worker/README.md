@@ -11,7 +11,7 @@ Este Worker é um **gateway** que recebe uma requisição autenticada, faz a aut
 - **Secrets exclusivos por ambiente:** Sandbox usa `SANTANDER_CLIENT_ID` / `SANTANDER_CLIENT_SECRET`; Produção usa `SANTANDER_PROD_CLIENT_ID` / `SANTANDER_PROD_CLIENT_SECRET` (não reutiliza os do Sandbox). Nas consultas de produção, o header `X-Application-Key` recebe o `SANTANDER_PROD_CLIENT_ID`.
 - **bankNumber (v0.0.13, ambos os ambientes):** string de **1 a 13 dígitos** (schema oficial `BankNumber`, pattern `^[0-9]{1,13}$`). Zeros à esquerda e dígito verificador são **preservados** (nunca convertido para inteiro); o separador de apresentação `-` é removido (ex.: `000000002533-0` → `0000000025330`, `0000000024350` → `0000000024350`).
 - **Consulta detalhada (v0.0.13):** `GET /bill-detail` (Sandbox) e `GET /production/bill-detail` (Produção) implementam a operação oficial `GET /bills/{bill_id}?tipoConsulta=bankslip`, com `bill_id = <beneficiaryCode>.<bankNumber>` (parâmetro `BillId` do YAML).
-- **Planejado (NÃO implementado):** PDF do boleto via `POST /bills/{bill_id}/bank_slips` com body `{"payerDocumentNumber"}`. Atenção: o `BillIdPDF` tem composição **diferente** da consulta detalhada — `BankNumber.BeneficiaryCode` (nosso número primeiro) ou linha digitável completa.
+- **Segunda via em PDF (v0.0.18, ETAPA 06):** `POST /production/bill-pdf` — implementada; detalhes na seção "ETAPA 06" ao final deste README.
 
 > **Regra de ouro:** o arquivo `key.pem` é a **chave privada** do seu certificado. Ele nunca deve ser enviado para o GitHub, colado em chats ou guardado dentro da pasta do projeto.
 
@@ -473,3 +473,47 @@ curl.exe -i "$base/production/bill-detail?beneficiaryCode=X&bankNumber=Y"
 ```
 
 A resposta tem a mesma forma das outras rotas de consulta: `ok`, `http_status`, `bill` (com `payer` e `bankslip`), `elapsed_ms` — nunca expõe token, credenciais ou corpo bruto.
+
+---
+
+## ETAPA 06 — Segunda via oficial em PDF (a partir da v0.0.18)
+
+Nova rota no Worker, espelhando a operação oficial `POST /bills/{bill_id}/bank_slips`:
+
+| Rota | Método | Uso |
+|---|---|---|
+| `/production/bill-pdf` | POST | **Produção** (destino fixo `trust-open.api.santander.com.br`) |
+
+### Corpo da requisição (autenticada com Bearer `SANTANDER_GATEWAY_TOKEN`)
+
+```json
+{ "bankNumber": "0000000024350", "beneficiaryCode": "006261558", "payerDocumentNumber": "04272598000129" }
+```
+
+- **Composição do BillIdPDF — ATENÇÃO, ordem INVERTIDA em relação à consulta detalhada:**
+  `bill_id = <BankNumber>.<BeneficiaryCode>` (nosso número primeiro, depois o convênio).
+  A consulta detalhada (ETAPA 05) usa `<beneficiaryCode>.<bankNumber>` — não confundir.
+  Ex.: convênio `006261558` + Nosso Número retornado `24350` → BillIdPDF `24350.6261558`.
+- **`payerDocumentNumber`:** no OpenAPI oficial é **integer/int64, maxLength 15** — o Worker envia `Number(payerDocumentNumber)` quando o documento tem só dígitos (ex.: CNPJ devolvido com 15 posições, `004272598000129`). O hook do backend Skip (`santander_bill_pdf.pb.js`) normaliza o documento (15→14 dígitos para CNPJ, CPF com 11, DV validado) e preserva o original para o corpo bancário.
+- **Validação do link:** o Worker só repassa o link do PDF quando ele é `https://` e o host termina em `santander.com.br` (ex.: `*.santander.com.br`). Qualquer outro destino é descartado com `error_stage: "security"` — o link nunca é reconstruído, só repassado.
+- **Resposta de sucesso:** `{ "ok": true, "link": "https://…santander.com.br/…", "link_host": "…", "generated_at": "…", "http_status": 200, "elapsed_ms": … }` — nunca expõe token nem credenciais.
+
+### Publicação manual (na sua máquina Windows)
+
+O Worker **não é publicado automaticamente** pelo projeto. Para ativar a rota:
+
+```powershell
+git pull
+cd worker
+npx wrangler deploy
+```
+
+### Rollback
+
+Para voltar o Worker a uma versão anterior (ex.: antes da ETAPA 06):
+
+```powershell
+git checkout <hash> -- worker/src/worker.js
+cd worker
+npx wrangler deploy
+```
