@@ -1,4 +1,4 @@
-// src/services/santander.ts (v0.0.14)
+// src/services/santander.ts (v0.0.21)
 // Serviço do painel para a integração Santander (Skip Cloud -> Cloudflare Worker mTLS).
 // Cada ambiente (sandbox | production) tem linha própria em santander_configs, com
 // dados, status, token e logs independentes. Em Produção, Client ID/Secret ficam só
@@ -311,6 +311,12 @@ export function consultSantanderBillDetail(params: {
 /** Diagnóstico sanitizado do download do PDF (v0.0.20) — nunca traz URL, SAS
  * nem token: apenas números, domínio e presença de parâmetros de autorização. */
 export interface BillPdfDownloadDiag {
+  /** v0.0.21 — hostname exato bloqueado pela allowlist (sem URL nem valores SAS). */
+  blocked_host: string | null
+  /** v0.0.21 — 'initial' (endereço inicial) | 'redirect' | null. */
+  blocked_stage: 'initial' | 'redirect' | null
+  /** v0.0.21 — quantos redirecionamentos válidos precederam o bloqueio. */
+  redirect_count: number | null
   link_http_status: number | null
   link_content_type: string | null
   link_has_query: boolean
@@ -353,6 +359,8 @@ export interface BillPdfResponse {
   }
   /** Compatibilidade com a resposta anterior (link direto) — nunca renderizado. */
   pdf_link?: string | null
+  /** v0.0.21 — diagnóstico sanitizado do download também em falha (502 do hook). */
+  download?: BillPdfDownloadDiag | null
   gateway?: {
     http_status: number | null
     elapsed_ms: number | null

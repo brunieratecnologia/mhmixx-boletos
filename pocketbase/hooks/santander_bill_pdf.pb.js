@@ -1,5 +1,8 @@
 // pocketbase/hooks/santander_bill_pdf.pb.js
 // ETAPA 06 (v0.0.20) — Segunda via OFICIAL em PDF (arquivo real, não link).
+// v0.0.21 — o diagnóstico sanitizado do download (hostname bloqueado pela
+// allowlist, estágio initial|redirect, redirects) é repassado ao painel TAMBÉM
+// em respostas 502 (download do PDF fora da allowlist).
 // Operação oficial (OpenAPI 3.0.3): POST /bills/{bill_id}/bank_slips, com o
 // bill_id (parâmetro BillIdPDF do YAML) = "<BankNumber>.<BeneficiaryCode>" —
 // ordem INVERTIDA em relação à consulta detalhada (BeneficiaryCode.BankNumber).
@@ -320,6 +323,28 @@ routerAdd('POST', '/backend/v1/santander/bill-pdf', (e) => {
         gateway_http_status: gwStatus,
       },
     })
+    // v0.0.21 — repassa ao painel o diagnóstico sanitizado do Worker também em
+    // 502: além de error/http_status, o objeto "download" traz o HOSTNAME exato
+    // bloqueado pela allowlist (blocked_host), o estágio (initial|redirect) e a
+    // contagem de redirecionamentos — nunca a URL completa nem valores de SAS.
+    const gatewayDownloadDiag = sanitizeDiag(gwBody && gwBody.download)
+    writeLog({
+      environment: environment,
+      status: 'error',
+      httpStatus: gwStatus,
+      duration: duration,
+      authEmail: auth.email || 'admin',
+      summary: friendly,
+      errorMessage: gwStatus >= 400 ? 'Gateway HTTP ' + gwStatus : null,
+      details: {
+        bank_number_sent: bankNumber,
+        beneficiary_code: beneficiaryCode,
+        payer_doc_provided: Boolean(payerDocument),
+        gateway_error_stage: errorStage,
+        gateway_http_status: gwStatus,
+        download: gatewayDownloadDiag,
+      },
+    })
     return e.json(502, {
       success: false,
       error_code: 'GATEWAY_ERROR',
@@ -332,6 +357,7 @@ routerAdd('POST', '/backend/v1/santander/bill-pdf', (e) => {
         trace_id: sanitizeText(gwBody && gwBody.trace_id),
         elapsed_ms: sanitizeNumber(gwBody && gwBody.elapsed_ms),
       },
+      download: gatewayDownloadDiag,
       duration_ms: duration,
     })
   }
@@ -386,6 +412,12 @@ routerAdd('POST', '/backend/v1/santander/bill-pdf', (e) => {
   function sanitizeDiag(raw) {
     if (!raw || typeof raw !== 'object') return null
     return {
+      // v0.0.21 — diagnóstico do bloqueio pela allowlist: apenas o HOSTNAME
+      // (nunca URL completa nem valores de parâmetros SAS), estágio do bloqueio
+      // (initial|redirect) e contagem de redirecionamentos precedentes.
+      blocked_host: sanitizeText(raw.blocked_host),
+      blocked_stage: sanitizeText(raw.blocked_stage),
+      redirect_count: sanitizeNumber(raw.redirect_count),
       link_http_status: sanitizeNumber(raw.link_http_status),
       link_content_type: sanitizeText(raw.link_content_type),
       link_has_query: Boolean(raw.link_has_query),

@@ -85,6 +85,10 @@ const PDF_DOWNLOAD_ALLOWED_HOSTS = [
   // partir do link REAL retornado em homologação ( MALIBU QUIOSQUE, 0000000024350).
   'santanderbillpdf.blob.core.windows.net',
 ]
+// v0.0.21 — allowlist INTACTA (nenhum host novo liberado). Quando o download
+// cai fora dela, o diagnóstico sanitizado reporta o HOSTNAME exato bloqueado
+// (blocked_host), o estágio (blocked_stage: initial|redirect) e quantos
+// redirecionamentos precederam (redirect_count) — nunca a URL nem valores SAS.
 const PDF_DOWNLOAD_MAX_BYTES = 5 * 1024 * 1024 // 5 MB — limite conservador do boleto
 const PDF_DOWNLOAD_TIMEOUT_MS = 15_000
 const PDF_LINK_AUTH_PARAM_NAMES = ['sig', 'se', 'sp', 'sv', 'sr', 'sip', 'spr', 'srt', 'st']
@@ -172,6 +176,12 @@ async function downloadBillPdf(link, base) {
     download_bytes: null,
     download_final_host: null,
     download_followed_redirect: false,
+    // v0.0.21 — diagnóstico do bloqueio pela allowlist: apenas o HOSTNAME
+    // (nunca a URL completa, nem valores de query/parâmetros SAS), em que
+    // estágio o bloqueio ocorreu e quantos redirecionamentos precederam.
+    blocked_host: null,
+    blocked_stage: null, // 'initial' | 'redirect' | null
+    redirect_count: 0,
     storage_error_code: null,
     elapsed_ms: null,
   }
@@ -186,8 +196,15 @@ async function downloadBillPdf(link, base) {
     return { error: 'O link do PDF retornado é inválido.', diag }
   }
   if (!pdfDownloadHostAllowed(new URL(current).hostname)) {
+    // v0.0.21 — bloqueio no ENDEREÇO INICIAL: hostname exato no diagnóstico
+    // (sem caminho, query ou valor de parâmetro SAS).
+    diag.blocked_host = new URL(current).hostname
+    diag.blocked_stage = 'initial'
     return {
-      error: 'O link do PDF aponta para um host fora da allowlist e o download foi bloqueado.',
+      error:
+        'O link do PDF aponta para um host fora da allowlist (' +
+        diag.blocked_host +
+        ') e o download foi bloqueado.',
       diag,
     }
   }
@@ -200,7 +217,18 @@ async function downloadBillPdf(link, base) {
       return { error: 'URL de download inválida.', diag }
     }
     if (url.protocol !== 'https:' || !pdfDownloadHostAllowed(url.hostname)) {
-      return { error: 'Destino de download fora da allowlist de hosts oficiais — bloqueado.', diag }
+      // v0.0.21 — bloqueio em REDIRECIONAMENTO: hostname exato, estágio e
+      // quantos saltos válidos precederam o bloqueio (sem URL nem valores SAS).
+      diag.blocked_host = url.hostname
+      diag.blocked_stage = 'redirect'
+      diag.redirect_count = hop
+      return {
+        error:
+          'Destino de download fora da allowlist de hosts oficiais (' +
+          url.hostname +
+          ') — bloqueado.',
+        diag,
+      }
     }
 
     let upstream = null

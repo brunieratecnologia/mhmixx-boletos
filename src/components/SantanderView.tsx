@@ -97,10 +97,9 @@ const billSchema = z.object({
 
 type BillFormValues = z.infer<typeof billSchema>
 
-/** Versão exibida nas telas (v0.0.20 — PDF real: Worker baixa o arquivo e o
- * backend Skip entrega o binário; o link de 5 min do Santander nunca é usado
- * no navegador). */
-const APP_VERSION = '0.0.20'
+/** Versão exibida nas telas (v0.0.21 — diagnóstico sanitizado do download do
+ * PDF: hostname bloqueado pela allowlist, estágio do bloqueio e redirects). */
+const APP_VERSION = '0.0.21'
 
 /** Valor monetário no formato brasileiro (ex.: 332.55 → "R$ 332,55"). */
 function formatBRL(value: string | number | null | undefined): string {
@@ -357,11 +356,27 @@ export default function SantanderView() {
         setPdfErrorMessage(res.message || 'Falha na solicitação do PDF.')
         toast.error(res.message || 'Falha na solicitação do PDF.')
       }
-    } catch {
+    } catch (err) {
+      // v0.0.21 — o hook devolve 502 com o diagnóstico sanitizado do Worker
+      // (error_stage, http_status, hostname bloqueado, estágio do bloqueio).
+      // Extraímos esse corpo (ClientResponseError.response.data) e exibimos no
+      // painel em vez da mensagem genérica de falha de comunicação.
       setPdfStatus('error')
-      const msg = 'Falha de comunicação com o backend na solicitação do PDF.'
-      setPdfErrorMessage(msg)
-      toast.error(msg)
+      const body =
+        err && typeof err === 'object' && 'response' in err
+          ? ((err as { response?: { data?: unknown } }).response?.data ?? null)
+          : null
+      const data = body && typeof body === 'object' ? (body as BillPdfResponse) : null
+      if (data && (data.message || data.gateway || data.download)) {
+        setPdfResult(data)
+        const msg = data.message || 'Falha na solicitação do PDF.'
+        setPdfErrorMessage(msg)
+        toast.error(msg)
+      } else {
+        const msg = 'Falha de comunicação com o backend na solicitação do PDF.'
+        setPdfErrorMessage(msg)
+        toast.error(msg)
+      }
     } finally {
       setPdfRequesting(false)
     }
@@ -437,17 +452,30 @@ export default function SantanderView() {
     setTimeout(() => URL.revokeObjectURL(url), 60_000)
   }
 
-  /** Diagnóstico sanitizado (sem URL, SAS ou token) para exibir em tela. */
+  /** Diagnóstico sanitizado (sem URL, SAS ou token) para exibir em tela —
+   * v0.0.21: inclui hostname bloqueado pela allowlist e estágio do bloqueio. */
   function pdfDiagSummary(diag: BillPdfDownloadDiag | null | undefined): string | null {
     if (!diag) return null
     const parts: string[] = []
+    if (diag.blocked_host) {
+      const stage =
+        diag.blocked_stage === 'redirect'
+          ? 'bloqueio em redirecionamento'
+          : diag.blocked_stage === 'initial'
+            ? 'bloqueio no endereço inicial'
+            : 'bloqueio'
+      parts.push(stage + ' — host: ' + diag.blocked_host)
+      if (diag.redirect_count != null && diag.redirect_count > 0) {
+        parts.push('redirecionamentos anteriores: ' + diag.redirect_count)
+      }
+    }
     if (diag.link_http_status !== null && diag.link_http_status !== undefined) {
       parts.push('HTTP do link: ' + diag.link_http_status)
     }
     if (diag.download_http_status !== null && diag.download_http_status !== undefined) {
       parts.push('HTTP do download: ' + diag.download_http_status)
     }
-    if (diag.download_final_host) parts.push('domínio: ' + diag.download_final_host)
+    if (diag.download_final_host) parts.push('domínio final: ' + diag.download_final_host)
     if (diag.link_has_authorization_params) parts.push('parâmetros de autorização: presentes')
     else if (diag.link_has_query) parts.push('parâmetros de autorização: ausentes')
     if (diag.storage_error_code) parts.push('erro do armazenamento: ' + diag.storage_error_code)
@@ -1219,9 +1247,15 @@ export default function SantanderView() {
                             />
                             <span>{pdfErrorMessage}</span>
                           </div>
-                          {pdfDiagSummary(pdfResult?.pdf?.download) && (
+                          {pdfResult?.gateway?.error_stage && (
+                            <p className="font-mono text-[10px] text-red-400/80">
+                              etapa da falha: {pdfResult.gateway.error_stage} · HTTP do gateway:{' '}
+                              {pdfResult.gateway.http_status ?? '—'}
+                            </p>
+                          )}
+                          {pdfDiagSummary(pdfResult?.pdf?.download || pdfResult?.download) && (
                             <p className="font-mono text-[10px] text-red-400/80 break-all">
-                              {pdfDiagSummary(pdfResult?.pdf?.download)}
+                              {pdfDiagSummary(pdfResult?.pdf?.download || pdfResult?.download)}
                             </p>
                           )}
                         </div>

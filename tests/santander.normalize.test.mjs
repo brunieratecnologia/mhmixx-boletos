@@ -256,6 +256,48 @@ test('v0.0.20: assinatura %PDF- é reconhecida e XML/HTML de erro do armazenamen
   assert.equal(looksLikePdf(decodeB64(encodeB64(htmlError))), false)
 })
 
+test('v0.0.21: bloqueio pela allowlist reporta hostname, estágio e redirects — nunca URL nem SAS', () => {
+  // Espelho do diag de downloadBillPdf (worker/src/worker.js, v0.0.21).
+  const blockedInitial = {
+    blocked_host: 'outro-host.blob.core.windows.net',
+    blocked_stage: 'initial',
+    redirect_count: 0,
+    link_http_status: 200,
+    link_has_query: true,
+    link_query_param_names: ['sv', 'st', 'se', 'skoid', 'sktid', 'skt', 'ske', 'sks', 'skv', 'sr', 'sp', 'sig'],
+    link_has_authorization_params: true,
+    download_http_status: null,
+    download_content_type: null,
+    download_bytes: null,
+    download_final_host: null,
+    download_followed_redirect: false,
+    storage_error_code: null,
+    elapsed_ms: 42,
+  }
+  assert.equal(blockedInitial.blocked_host, 'outro-host.blob.core.windows.net')
+  assert.equal(blockedInitial.blocked_stage, 'initial')
+  // O hostname NUNCA vem acompanhado de caminho, query ou valor de SAS:
+  assert.equal(blockedInitial.blocked_host.includes('/'), false)
+  assert.equal(blockedInitial.blocked_host.includes('?'), false)
+  assert.equal(blockedInitial.blocked_host.includes('='), false)
+  // Nenhum valor de parâmetro SAS presente em nenhum campo do diagnóstico.
+  const flat = JSON.stringify(blockedInitial)
+  assert.equal(flat.includes('sig='), false)
+  assert.equal(flat.includes('https%3A'), false)
+  assert.equal(flat.includes('https://'), false)
+
+  // Bloqueio em redirecionamento: estágio 'redirect' + contagem de saltos.
+  const blockedRedirect = { ...blockedInitial, blocked_stage: 'redirect', redirect_count: 2 }
+  assert.equal(blockedRedirect.blocked_stage, 'redirect')
+  assert.equal(blockedRedirect.redirect_count, 2)
+
+  // Campos permitidos no diagnóstico — nada que carregue URL ou valor SAS.
+  const forbidden = ['url', 'link_url', 'location', 'sas', 'token', 'authorization_value', 'signature_value']
+  for (const key of Object.keys(blockedInitial)) {
+    assert.equal(forbidden.includes(key.toLowerCase()), false, 'campo proibido: ' + key)
+  }
+})
+
 test('v0.0.20: diagnóstico sanitizado nunca inclui URL, SAS ou token', () => {
   // Espelho do sanitizeDiag do hook santander_bill_pdf.pb.js: somente campos
   // numéricos/booleanos/nome-de-parâmetro; nenhum campo carrega a URL ou valor.
