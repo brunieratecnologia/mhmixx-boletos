@@ -74,6 +74,31 @@ const BENEFICIARY_CODE_PATTERN = /^\d{1,9}$/
 // Etapa 06: validação de segurança do link do PDF — somente https + domínio
 // oficial do Santander. Nada fora disso é repassado ao backend.
 const PDF_LINK_ALLOWED_SUFFIX = '.santander.com.br'
+// Etapa 06 (v0.0.20): o Worker BAIXA o PDF imediatamente (o link oficial tem
+// validade de CINCO MINUTOS — manual Santander API de Cobrança v2.5, seção 6.5,
+// páginas 46/47). O binário (base64) segue para o backend Skip; o link nunca é
+// exposto ao painel. Download permitido APENAS para hosts na allowlist abaixo
+// (nunca passthrough arbitrário — o destino é validado a cada redirecionamento).
+const PDF_DOWNLOAD_ALLOWED_HOSTS = [
+  'santander.com.br',
+  // Host de armazenamento Azure usado pelo Santander para os PDFs — validado a
+  // partir do link REAL retornado em homologação ( MALIBU QUIOSQUE, 0000000024350).
+  'santanderbillpdf.blob.core.windows.net',
+]
+const PDF_DOWNLOAD_MAX_BYTES = 5 * 1024 * 1024 // 5 MB — limite conservador do boleto
+const PDF_DOWNLOAD_TIMEOUT_MS = 15_000
+const PDF_LINK_AUTH_PARAM_NAMES = ['sig', 'se', 'sp', 'sv', 'sr', 'sip', 'spr', 'srt', 'st']
+// Armazenamento Azure Blob: erros com corpo XML (Code/Message) em qualquer status.
+const STORAGE_ERROR_CODES = [
+  'PublicAccessNotPermitted',
+  'AuthorizationFailure',
+  'AuthenticationFailed',
+  'NoAuthenticationInformation',
+  'InvalidQueryParameterValue',
+  'MissingRequiredQueryParameter',
+  'BlobNotFound',
+  'AuthorizationPermissionMismatch',
+]
 
 // --- Cache em memória, SEPARADO por ambiente (nada compartilhado) ---
 // Sandbox: vive apenas enquanto a instância do Worker estiver ativa.
@@ -89,9 +114,205 @@ let pendingProdRequest = null
 //   - bill_id = BillIdPDF = "<BankNumber>.<BeneficiaryCode>" (ordem INVERTIDA
 //     em relação à consulta detalhada, que usa BeneficiaryCode.BankNumber).
 //   - corpo: { "payerDocumentNumber": <integer/int64, maxLength 15> }.
-// O Worker NÃO baixa nem reconstrói o PDF: valida o link retornado (https +
-// domínio oficial Santander) e o repassa ao backend Skip, que o entrega ao
-// painel. Nenhum token/credencial aparece em respostas ou erros.
+// v0.0.20 — o link devolvido pelo Santander tem validade de CINCO MINUTOS e
+// acesso só com os parâmetros de autorização da própria URL (o download
+// anônimo devolve "PublicAccessNotPermitted" do Azure Storage). O Worker
+// BAIXA o PDF imediatamente após receber o link: segue no máximo 3
+// redirecionamentos, cada destino validado na allowlist de hosts, sem
+// reescrever a query string (parâmetros SAS intactos) e sem enviar o Access
+// Token nem qualquer credencial ao host de armazenamento. O binário volta em
+// base64 ao backend Skip; o link nunca é exposto ao painel.
+// ==========================================================================
+
+/** Host permitido para o download do PDF (allowlist exata, sem curinga). */
+function pdfDownloadHostAllowed(hostname) {
+  return PDF_DOWNLOAD_ALLOWED_HOSTS.includes(String(hostname || '').toLowerCase())
+}
+
+/** Nomes dos parâmetros de query (sem valores) — para o diagnóstico sanitizado. */
+function queryParamNames(url) {
+  const names = []
+  url.searchParams.forEach((_value, key) => {
+    if (!names.includes(key)) names.push(key)
+  })
+  return names
+}
+
+/** Presença de parâmetros SAS conhecidos (sig/se/sp/sv/sr/sip/spr/srt/st). */
+function hasAuthorizationParams(url) {
+  return PDF_LINK_AUTH_PARAM_NAMES.some((name) => url.searchParams.has(name))
+}
+
+/** Corpo é XML de erro de armazenamento? Extrai o código (diagnóstico sanitizado). */
+function storageErrorCode(upstream, text) {
+  const contentType = String(upstream.headers.get('content-type') || '')
+  const startsXml = text.trimStart().startsWith('<')
+  if (!/xml/i.test(contentType) && !startsXml) return null
+  const match = /<(?:\w+:)?Code>\s*([A-Za-z]+)\s*<\/(?:\w+:)?Code>/.exec(text)
+  if (match && STORAGE_ERROR_CODES.includes(match[1])) return match[1]
+  return startsXml ? 'StorageErrorXml' : null
+}
+
+/**
+ * Baixa o PDF do link oficial: no máximo 3 redirecionamentos (Location intacto,
+ * incluindo a query string), cada destino validado na allowlist. Nenhum header
+ * de autorização é enviado ao host de armazenamento; nenhum dado do link é
+ * devolvido (só o diagnóstico sanitizado).
+ */
+async function downloadBillPdf(link, base) {
+  const startedAt = Date.now()
+  const diag = {
+    link_http_status: null,
+    link_content_type: null,
+    link_has_query: false,
+    link_query_param_names: [],
+    link_has_authorization_params: false,
+    download_http_status: null,
+    download_content_type: null,
+    download_bytes: null,
+    download_final_host: null,
+    download_followed_redirect: false,
+    storage_error_code: null,
+    elapsed_ms: null,
+  }
+
+  let current = link
+  try {
+    const firstUrl = new URL(current)
+    diag.link_has_query = firstUrl.search.length > 0
+    diag.link_query_param_names = queryParamNames(firstUrl)
+    diag.link_has_authorization_params = hasAuthorizationParams(firstUrl)
+  } catch {
+    return { error: 'O link do PDF retornado é inválido.', diag }
+  }
+  if (!pdfDownloadHostAllowed(new URL(current).hostname)) {
+    return {
+      error: 'O link do PDF aponta para um host fora da allowlist e o download foi bloqueado.',
+      diag,
+    }
+  }
+
+  for (let hop = 0; hop < 4; hop++) {
+    let url = null
+    try {
+      url = new URL(current)
+    } catch {
+      return { error: 'URL de download inválida.', diag }
+    }
+    if (url.protocol !== 'https:' || !pdfDownloadHostAllowed(url.hostname)) {
+      return { error: 'Destino de download fora da allowlist de hosts oficiais — bloqueado.', diag }
+    }
+
+    let upstream = null
+    try {
+      upstream = await fetch(url.toString(), {
+        method: 'GET',
+        headers: { Accept: 'application/pdf' },
+        redirect: 'manual',
+        signal: AbortSignal.timeout(PDF_DOWNLOAD_TIMEOUT_MS),
+      })
+    } catch {
+      return { error: 'Falha de transporte ao baixar o PDF (sem resposta HTTP).', diag }
+    }
+
+    const status = upstream.status
+    const contentType = upstream.headers.get('content-type') || ''
+    if (hop === 0) {
+      diag.link_http_status = status
+      diag.link_content_type = sanitize(contentType || undefined) || null
+    }
+
+    if (status >= 300 && status < 400) {
+      const location = upstream.headers.get('location')
+      if (!location) {
+        return { error: `Redirecionamento HTTP ${status} sem Location.`, diag }
+      }
+      // Location relativo resolvido CONTRA a URL atual; query preservada.
+      try {
+        current = new URL(location, url).toString()
+      } catch {
+        return { error: `Location de redirecionamento HTTP ${status} inválido.`, diag }
+      }
+      diag.download_followed_redirect = true
+      try {
+        upstream.body && upstream.body.cancel()
+      } catch {}
+      continue
+    }
+
+    diag.download_http_status = status
+    diag.download_content_type = sanitize(contentType || undefined) || null
+    diag.download_final_host = url.hostname
+
+    // Corpo lido com teto: 1 byte além do limite indica PDF grande demais.
+    const buffer = await upstream.arrayBuffer()
+    if (buffer.byteLength > PDF_DOWNLOAD_MAX_BYTES) {
+      return { error: 'O PDF excede o tamanho máximo aceito (5 MB).', diag }
+    }
+    diag.download_bytes = buffer.byteLength
+    diag.elapsed_ms = Date.now() - startedAt
+
+    if (status < 200 || status >= 300) {
+      let text = ''
+      try {
+        text = new TextDecoder().decode(buffer).slice(0, MAX_BODY_CHARS)
+      } catch {
+        text = ''
+      }
+      diag.storage_error_code = storageErrorCode(upstream, text)
+      if (diag.storage_error_code === 'PublicAccessNotPermitted') {
+        return {
+          error:
+            'O armazenamento recusou o download: acesso público não permitido (PublicAccessNotPermitted). A URL veio sem parâmetros de autorização válidos.',
+          diag,
+        }
+      }
+      return {
+        error:
+          `O download do PDF falhou (HTTP ${status})` +
+          (diag.storage_error_code ? `: ${diag.storage_error_code}.` : '.'),
+        diag,
+      }
+    }
+
+    // Não é aceito XML/HTML de erro como PDF válido: só application/pdf com
+    // assinatura %PDF- passa (XML/HTML de erro é convertido em diagnóstico).
+    const bytes = new Uint8Array(buffer)
+    const signatureOk =
+      bytes.length > 4 &&
+      bytes[0] === 0x25 &&
+      bytes[1] === 0x50 &&
+      bytes[2] === 0x44 &&
+      bytes[3] === 0x46 // %PDF-
+    const contentTypeOk = /pdf/i.test(contentType)
+    if (!signatureOk || !contentTypeOk) {
+      diag.storage_error_code = storageErrorCode(
+        upstream,
+        new TextDecoder().decode(buffer).slice(0, MAX_BODY_CHARS),
+      )
+      return {
+        error: diag.storage_error_code
+          ? `O armazenamento devolveu um erro em vez do PDF (${diag.storage_error_code}).`
+          : 'O arquivo baixado não é um PDF válido (assinatura %PDF- ausente ou Content-Type incompatível).',
+        diag,
+      }
+    }
+
+    return {
+      ok: true,
+      content_base64: btoa(
+        Array.from(bytes)
+          .map((b) => String.fromCharCode(b))
+          .join(''),
+      ),
+      size_bytes: bytes.length,
+      content_type: contentType || 'application/pdf',
+      diag,
+    }
+  }
+  return { error: 'Número máximo de redirecionamentos excedido no download do PDF.', diag }
+}
+
 // ==========================================================================
 async function handleProdBillPdf(request, env) {
   const startedAt = Date.now()
@@ -254,7 +475,8 @@ async function handleProdBillPdf(request, env) {
     )
   }
 
-  // Validação de segurança do link: somente https + domínio oficial Santander.
+  // Validação de segurança do link: somente https + domínio oficial Santander
+  // (allowlist de hosts — mesma regra da etapa anterior, preservada).
   let parsed = null
   try {
     parsed = new URL(link)
@@ -279,14 +501,37 @@ async function handleProdBillPdf(request, env) {
     )
   }
 
+  // v0.0.20 — Baixa o PDF IMEDIATAMENTE (o link oficial tem validade de 5
+  // minutos e o download anônimo no armazenamento Azure devolve
+  // PublicAccessNotPermitted). Allowlist de hosts a cada salto; query string
+  // (parâmetros SAS) preservada; nenhuma credencial enviada ao armazenamento.
+  const download = await downloadBillPdf(link, base)
+  if (!download || download.ok !== true) {
+    return json(
+      {
+        ok: false,
+        http_status: httpStatus,
+        ...base,
+        error_stage: 'download',
+        error: (download && download.error) || 'Falha no download do PDF.',
+        download: (download && download.diag) || null,
+        elapsed_ms: Date.now() - startedAt,
+      },
+      502,
+    )
+  }
+
   return json(
     {
       ok: true,
       http_status: httpStatus,
-      elapsed_ms: elapsedMs,
-      link: link,
-      link_host: parsed.hostname,
+      elapsed_ms: Date.now() - startedAt,
+      content_base64: download.content_base64,
+      size_bytes: download.size_bytes,
+      content_type: download.content_type,
       generated_at: new Date().toISOString(),
+      link_host: parsed.hostname,
+      download: download.diag,
     },
     200,
   )

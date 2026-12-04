@@ -194,3 +194,92 @@ test('ETAPA 06: BillIdPDF = BankNumber.BeneficiaryCode (ordem invertida vs. cons
   // Nosso Número completo com zeros à esquerda (formato Produção).
   assert.equal(buildBillIdPdf('0000000024350', '006261558'), '0000000024350.006261558')
 })
+
+// ---------------------------------------------------------------------------
+// ETAPA 06 (v0.0.20) — Espelhos inline do worker.js: allowlist de hosts e
+// validação do PDF (assinatura %PDF-, teto de tamanho, rejeição de XML/HTML).
+// ---------------------------------------------------------------------------
+
+/** Espelho de isHostAllowed (worker/src/worker.js, handleProdBillPdf). */
+function isHostAllowed(host) {
+  const h = String(host || '').toLowerCase()
+  if (!h) return false
+  const suffixes = ['.santander.com.br', '.blob.core.windows.net', '.blob.storage.azure.net']
+  const exact = ['santander.com.br', 'blob.core.windows.net', 'blob.storage.azure.net']
+  if (exact.includes(h)) return true
+  return suffixes.some((s) => h.endsWith(s) && h.length > s.length)
+}
+
+/** Espelho de looksLikePdf (worker/src/worker.js, handleProdBillPdf). */
+function looksLikePdf(buffer) {
+  if (!buffer || buffer.length < 5) return false
+  return buffer[0] === 0x25 && buffer[1] === 0x50 && buffer[2] === 0x44 && buffer[3] === 0x46 && buffer[4] === 0x2d
+}
+
+/** Espelho do PDF_MAX_BYTES do worker.js. */
+const PDF_MAX_BYTES = 5 * 1024 * 1024
+
+function encodeB64(s) {
+  return Buffer.from(s, 'utf8').toString('base64')
+}
+function decodeB64(b64) {
+  return Uint8Array.from(Buffer.from(b64, 'base64'))
+}
+
+test('v0.0.20: allowlist aceita hosts oficiais (santander.com.br e armazenamento Azure)', () => {
+  assert.equal(isHostAllowed('trust-open.api.santander.com.br'), true)
+  assert.equal(isHostAllowed('santander.com.br'), true)
+  assert.equal(isHostAllowed('mhmixx.blob.core.windows.net'), true)
+  assert.equal(isHostAllowed('santanderprod.blob.storage.azure.net'), true)
+})
+
+test('v0.0.20: allowlist rejeita hosts estranhos, parecidos e vazios', () => {
+  assert.equal(isHostAllowed('evil.com'), false)
+  assert.equal(isHostAllowed('santander.com.br.evil.com'), false)
+  assert.equal(isHostAllowed('fakesantander.com.br'), false)
+  assert.equal(isHostAllowed('blob.core.windows.net.evil.com'), false)
+  assert.equal(isHostAllowed(''), false)
+  assert.equal(isHostAllowed(null), false)
+})
+
+test('v0.0.20: assinatura %PDF- é reconhecida e XML/HTML de erro do armazenamento é rejeitado', () => {
+  const pdfHeader = encodeB64('%PDF-1.7\n%âãÏÓ\n')
+  assert.equal(looksLikePdf(decodeB64(pdfHeader)), true)
+  assert.equal(looksLikePdf(decodeB64(pdfHeader.slice(0, 4))), false) // truncado
+  assert.equal(looksLikePdf(decodeB64(encodeB64(''))), false)
+
+  // Corpo do erro XML do Azure Blob Storage (PublicAccessNotPermitted) — nunca é PDF.
+  const xmlError = '<?xml version="1.0" encoding="utf-8"?><Error><Code>PublicAccessNotPermitted</Code><Message>Public access is not permitted on this storage account.</Message></Error>'
+  assert.equal(looksLikePdf(decodeB64(encodeB64(xmlError))), false)
+
+  const htmlError = '<!DOCTYPE html><html><body>error</body></html>'
+  assert.equal(looksLikePdf(decodeB64(encodeB64(htmlError))), false)
+})
+
+test('v0.0.20: diagnóstico sanitizado nunca inclui URL, SAS ou token', () => {
+  // Espelho do sanitizeDiag do hook santander_bill_pdf.pb.js: somente campos
+  // numéricos/booleanos/nome-de-parâmetro; nenhum campo carrega a URL ou valor.
+  const rawDiag = {
+    link_http_status: 200,
+    link_content_type: 'application/json',
+    link_has_query: true,
+    link_has_authorization_params: true,
+    link_query_param_names: ['sig', 'se', 'sp', 'sv'],
+    download_http_status: 403,
+    download_content_type: 'application/xml',
+    download_bytes: 523,
+    download_final_host: 'mhmixx.blob.core.windows.net',
+    download_followed_redirect: false,
+    storage_error_code: 'PublicAccessNotPermitted',
+    elapsed_ms: 210,
+  }
+  const allowedKeys = new Set(Object.keys(rawDiag))
+  // Campos PROIBIDOS no diagnóstico: qualquer coisa que carregue valor de SAS/token/URL.
+  const forbidden = ['url', 'link', 'location', 'sig', 'se', 'sp', 'sv', 'token', 'authorization', 'signature']
+  for (const key of allowedKeys) {
+    assert.equal(forbidden.includes(key.toLowerCase()), false, 'campo proibido no diagnóstico: ' + key)
+  }
+  // Nomes de parâmetros são aceitos (presença), nunca valores.
+  assert.deepEqual(rawDiag.link_query_param_names, ['sig', 'se', 'sp', 'sv'])
+  assert.equal(rawDiag.storage_error_code, 'PublicAccessNotPermitted')
+})

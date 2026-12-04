@@ -476,7 +476,7 @@ A resposta tem a mesma forma das outras rotas de consulta: `ok`, `http_status`, 
 
 ---
 
-## ETAPA 06 — Segunda via oficial em PDF (a partir da v0.0.18)
+## ETAPA 06 — Segunda via oficial em PDF (a partir da v0.0.18; arquivo real desde a v0.0.20)
 
 Nova rota no Worker, espelhando a operação oficial `POST /bills/{bill_id}/bank_slips`:
 
@@ -495,8 +495,47 @@ Nova rota no Worker, espelhando a operação oficial `POST /bills/{bill_id}/bank
   A consulta detalhada (ETAPA 05) usa `<beneficiaryCode>.<bankNumber>` — não confundir.
   Ex.: convênio `006261558` + Nosso Número retornado `24350` → BillIdPDF `24350.6261558`.
 - **`payerDocumentNumber`:** no OpenAPI oficial é **integer/int64, maxLength 15** — o Worker envia `Number(payerDocumentNumber)` quando o documento tem só dígitos (ex.: CNPJ devolvido com 15 posições, `004272598000129`). O hook do backend Skip (`santander_bill_pdf.pb.js`) normaliza o documento (15→14 dígitos para CNPJ, CPF com 11, DV validado) e preserva o original para o corpo bancário.
-- **Validação do link:** o Worker só repassa o link do PDF quando ele é `https://` e o host termina em `santander.com.br` (ex.: `*.santander.com.br`). Qualquer outro destino é descartado com `error_stage: "security"` — o link nunca é reconstruído, só repassado.
-- **Resposta de sucesso:** `{ "ok": true, "link": "https://…santander.com.br/…", "link_host": "…", "generated_at": "…", "http_status": 200, "elapsed_ms": … }` — nunca expõe token nem credenciais.
+
+### Como o PDF chega ao painel (v0.0.20) — download server-side, sem link no navegador
+
+O manual oficial (Guia API de Cobrança v2.5, seção 6.5) informa que o link do PDF tem
+validade de **CINCO MINUTOS** e não deve ser exposto ao cliente final. Por isso:
+
+1. O Worker solicita o link ao Santander (`POST /bills/{bill_id}/bank_slips`).
+2. **Imediatamente**, o próprio Worker baixa o PDF do link (fetch server-side, sem
+   credenciais — o token de acesso nunca é enviado ao armazenamento).
+3. O Worker valida: Content-Type `application/pdf`, tamanho (mínimo `%/PDF` do
+   cabeçalho, máximo 5 MB) e a assinatura **`%PDF-`** nos primeiros bytes. Erro XML
+   ou HTML do armazenamento (ex.: `PublicAccessNotPermitted`) NUNCA é tratado como PDF.
+4. O binário volta em `content_base64` (base64 padrão) para o backend Skip, que
+   revalida assinatura/tamanho e entrega ao painel. O painel gera um `blob:` local —
+   o link temporário do Santander nunca chega ao navegador.
+5. **Allowlist de hosts** (download e redirecionamentos): só hosts oficiais comprovados
+   — `*.santander.com.br` e o host de armazenamento Azure usado pelo Santander
+   (`blob.core.windows.net`, `blob.storage.azure.net` e subdomínios). `redirect: "manual"`
+   — o Worker nunca segue redirecionamento para host fora da lista.
+6. **Diagnóstico sanitizado** em falhas (`download` na resposta): HTTP da solicitação
+   do link, HTTP do download, Content-Type, host de origem/destino, presença (não
+   valor) de parâmetros de autorização e código de erro do armazenamento. A URL
+   completa, a assinatura SAS, tokens e documentos pessoais nunca são registrados.
+7. Se o download falhar, a resposta é `error_stage: "download"` com o diagnóstico —
+   **sem simular sucesso**.
+
+### Resposta de sucesso (v0.0.20)
+
+```json
+{
+  "ok": true,
+  "content_base64": "JVBERi0xLj…",
+  "size_bytes": 18432,
+  "content_type": "application/pdf",
+  "link_host": "…santander.com.br",
+  "generated_at": "…",
+  "download": { "…diagnóstico sanitizado…" },
+  "http_status": 200,
+  "elapsed_ms": 1200
+}
+```
 
 ### Publicação manual (na sua máquina Windows)
 
@@ -510,7 +549,7 @@ npx wrangler deploy
 
 ### Rollback
 
-Para voltar o Worker a uma versão anterior (ex.: antes da ETAPA 06):
+Para voltar o Worker a uma versão anterior (ex.: antes da ETAPA 06 / v0.0.20):
 
 ```powershell
 git checkout <hash> -- worker/src/worker.js

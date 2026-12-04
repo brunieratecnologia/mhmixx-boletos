@@ -1,13 +1,17 @@
 // pocketbase/hooks/santander_bill_pdf.pb.js
-// ETAPA 06 (v0.0.18) — Segunda via OFICIAL em PDF.
+// ETAPA 06 (v0.0.20) — Segunda via OFICIAL em PDF (arquivo real, não link).
 // Operação oficial (OpenAPI 3.0.3): POST /bills/{bill_id}/bank_slips, com o
 // bill_id (parâmetro BillIdPDF do YAML) = "<BankNumber>.<BeneficiaryCode>" —
 // ordem INVERTIDA em relação à consulta detalhada (BeneficiaryCode.BankNumber).
 // Corpo: { payerDocumentNumber: <integer/int64, maxLength 15> }.
 //
 // Fluxo: painel → backend Skip (esta rota) → Worker mTLS → Santander → link
-// oficial do PDF (validado no Worker: https + domínio santander.com.br) →
-// devolvido ao painel para visualizar/baixar. O PDF NUNCA é reconstruído aqui.
+// oficial do PDF (validade de 5 MINUTOS, com parâmetros de autorização na
+// própria URL) → o WORKER baixa o PDF imediatamente (allowlist de hosts,
+// sem credenciais) e devolve o binário em base64 → este hook valida
+// tamanho/Content-Type/assinatura %PDF- e repassa o arquivo ao painel.
+// O link temporário do Santander NUNCA é exposto ao navegador e o PDF nunca
+// é reconstruído/artificial aqui.
 //
 // Normalização de CPF/CNPJ: o Santander devolveu CNPJ com 15 dígitos (zero
 // adicional à esquerda, ex.: 004272598000129). Normalizamos para exibição e
@@ -292,6 +296,7 @@ routerAdd('POST', '/backend/v1/santander/bill-pdf', (e) => {
       http: 'O Santander recusou a solicitação do PDF (erro HTTP).',
       response: 'Resposta inválida do Santander ao gateway (PDF).',
       security: 'O link do PDF falhou na validação de segurança e não será repassado.',
+      download: 'O gateway não conseguiu baixar o PDF do armazenamento oficial.',
       config: 'Configuração incompleta no gateway (Worker).',
     }
     const friendly =
@@ -331,28 +336,101 @@ routerAdd('POST', '/backend/v1/santander/bill-pdf', (e) => {
     })
   }
 
-  // --- Sucesso: link oficial do PDF (validado no Worker) ---
-  const link = sanitizeText(gwBody.link) || ''
-  if (!link || link.indexOf('https://') !== 0) {
+  // --- Sucesso: PDF REAL baixado pelo Worker (binário em base64) ---
+  const b64 = String(gwBody.content_base64 || '')
+  const sizeBytes = sanitizeNumber(gwBody.size_bytes)
+  const contentType = sanitizeText(gwBody.content_type) || null
+  const linkHost = sanitizeText(gwBody.link_host) || null
+  const genAt = sanitizeText(gwBody.generated_at) || null
+  const dlDiag = gwBody.download && typeof gwBody.download === 'object' ? gwBody.download : null
+
+  // Tamanho: > 0 e dentro do teto do Worker (5 MB). A validação de
+  // Content-Type e assinatura %PDF- (e a rejeição de XML/HTML de erro do
+  // armazenamento) já foi feita pelo Worker — aqui apenas conferimos o mínimo
+  // para não repassar corpo vazio/absurdo.
+  const PDF_MAX_BYTES = 5 * 1024 * 1024
+  if (!b64 || !sizeBytes || sizeBytes <= 0 || sizeBytes > PDF_MAX_BYTES) {
     writeLog({
       environment: environment,
       status: 'error',
       httpStatus: gwStatus,
       duration: duration,
       authEmail: auth.email || 'admin',
-      summary: 'Resposta do gateway sem link de PDF válido.',
+      summary: 'Resposta do gateway sem o binário do PDF (tamanho inválido ou ausente).',
       errorMessage: null,
       details: {
         bank_number_sent: bankNumber,
         beneficiary_code: beneficiaryCode,
         gateway_error_stage: 'response',
+        pdf_size_bytes: sizeBytes,
       },
     })
     return e.json(502, {
       success: false,
-      error_code: 'PDF_LINK_INVALID',
-      message: 'O gateway respondeu sem um link de PDF válido (https + domínio Santander).',
+      error_code: 'PDF_CONTENT_INVALID',
+      message: 'O gateway não devolveu o arquivo do PDF (conteúdo ausente ou tamanho inválido).',
       environment: environment,
+      duration_ms: duration,
+    })
+  }
+
+  // Assinatura %PDF- conferida no primeiro bloco decodificável (10 bytes).
+  var head = ''
+  try {
+    head = atob(b64.slice(0, 16)).slice(0, 10)
+  } catch (_) {
+    head = ''
+  }
+  var signatureOk = head.indexOf('%PDF-') === 0
+
+  function sanitizeDiag(raw) {
+    if (!raw || typeof raw !== 'object') return null
+    return {
+      link_http_status: sanitizeNumber(raw.link_http_status),
+      link_content_type: sanitizeText(raw.link_content_type),
+      link_has_query: Boolean(raw.link_has_query),
+      link_has_authorization_params: Boolean(raw.link_has_authorization_params),
+      link_query_param_names: Array.isArray(raw.link_query_param_names)
+        ? raw.link_query_param_names.slice(0, 12).map(function (n) {
+            return String(n)
+          })
+        : [],
+      download_http_status: sanitizeNumber(raw.download_http_status),
+      download_content_type: sanitizeText(raw.download_content_type),
+      download_bytes: sanitizeNumber(raw.download_bytes),
+      download_final_host: sanitizeText(raw.download_final_host),
+      download_followed_redirect: Boolean(raw.download_followed_redirect),
+      storage_error_code: sanitizeText(raw.storage_error_code),
+      elapsed_ms: sanitizeNumber(raw.elapsed_ms),
+    }
+  }
+  const diag = sanitizeDiag(dlDiag)
+
+  if (!signatureOk) {
+    writeLog({
+      environment: environment,
+      status: 'error',
+      httpStatus: gwStatus,
+      duration: duration,
+      authEmail: auth.email || 'admin',
+      summary: 'Binário do PDF falhou na validação da assinatura %PDF-.',
+      errorMessage: null,
+      details: {
+        bank_number_sent: bankNumber,
+        beneficiary_code: beneficiaryCode,
+        gateway_error_stage: 'signature',
+        pdf_size_bytes: sizeBytes,
+        pdf_content_type: contentType,
+        download: diag,
+      },
+    })
+    return e.json(502, {
+      success: false,
+      error_code: 'PDF_SIGNATURE_INVALID',
+      message:
+        'O arquivo recebido do gateway não é um PDF válido (assinatura %PDF- ausente) — nenhum erro XML/HTML é aceito como boleto.',
+      environment: environment,
+      download: diag,
       duration_ms: duration,
     })
   }
@@ -363,15 +441,18 @@ routerAdd('POST', '/backend/v1/santander/bill-pdf', (e) => {
     httpStatus: gwStatus,
     duration: duration,
     authEmail: auth.email || 'admin',
-    summary: 'PDF oficial do boleto solicitado com sucesso — ' + envLabel,
+    summary: 'PDF oficial do boleto baixado e entregue (' + sizeBytes + ' bytes) — ' + envLabel,
     errorMessage: null,
     details: {
       bank_number_sent: bankNumber,
       beneficiary_code: beneficiaryCode,
-      link_host: sanitizeText(gwBody.link_host) || null,
+      link_host: linkHost,
+      pdf_size_bytes: sizeBytes,
+      pdf_content_type: contentType,
       payer_doc_provided: Boolean(payerDocument),
       payer_doc_kind: docNormalized ? docNormalized.kind : null,
       payer_doc_valid: docNormalized ? docNormalized.valid : null,
+      download: diag,
     },
   })
 
@@ -387,9 +468,13 @@ routerAdd('POST', '/backend/v1/santander/bill-pdf', (e) => {
       payer_document_kind: docNormalized ? docNormalized.kind : null,
     },
     pdf: {
-      link: link,
-      link_host: sanitizeText(gwBody.link_host) || null,
-      generated_at: sanitizeText(gwBody.generated_at) || null,
+      content_base64: b64,
+      size_bytes: sizeBytes,
+      content_type: contentType || 'application/pdf',
+      signature_ok: true,
+      generated_at: genAt,
+      link_host: linkHost,
+      download: diag,
     },
     gateway: {
       http_status: gwStatus,

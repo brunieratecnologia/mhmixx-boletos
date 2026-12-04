@@ -308,6 +308,23 @@ export function consultSantanderBillDetail(params: {
   })
 }
 
+/** Diagnóstico sanitizado do download do PDF (v0.0.20) — nunca traz URL, SAS
+ * nem token: apenas números, domínio e presença de parâmetros de autorização. */
+export interface BillPdfDownloadDiag {
+  link_http_status: number | null
+  link_content_type: string | null
+  link_has_query: boolean
+  link_query_param_names: string[]
+  link_has_authorization_params: boolean
+  download_http_status: number | null
+  download_content_type: string | null
+  download_bytes: number | null
+  download_final_host: string | null
+  download_followed_redirect: boolean
+  storage_error_code: string | null
+  elapsed_ms: number | null
+}
+
 /** Resposta do hook do PDF (ETAPA 06 — POST /backend/v1/santander/bill-pdf). */
 export interface BillPdfResponse {
   success: boolean
@@ -324,12 +341,18 @@ export interface BillPdfResponse {
     payer_document_normalized: string | null
     payer_document_kind: 'CPF' | 'CNPJ' | null
   }
+  /** v0.0.20 — PDF real baixado pelo Worker e repassado em base64 (sem link). */
   pdf?: {
-    /** Link oficial validado no Worker (https + domínio santander.com.br). */
-    link: string
-    link_host: string | null
+    content_base64: string
+    size_bytes: number
+    content_type: string | null
+    signature_ok: boolean
     generated_at: string | null
+    link_host: string | null
+    download: BillPdfDownloadDiag | null
   }
+  /** Compatibilidade com a resposta anterior (link direto) — nunca renderizado. */
+  pdf_link?: string | null
   gateway?: {
     http_status: number | null
     elapsed_ms: number | null
@@ -432,12 +455,13 @@ export async function consultBillComplete(params: {
 }
 
 /**
- * ETAPA 06 (v0.0.18) — POST /backend/v1/santander/bill-pdf.
+ * ETAPA 06 (v0.0.20) — POST /backend/v1/santander/bill-pdf.
  * Solicita a segunda via OFICIAL em PDF do Santander (POST /bills/{bill_id}/
  * bank_slips) usando os dados JÁ recuperados na consulta completa — sem
- * redigitar CNPJ ou Nosso Número. O hook compõe o BillIdPDF
- * (BankNumber.BeneficiaryCode), chama o Worker mTLS e devolve o link oficial
- * validado (https + domínio santander.com.br); o PDF nunca é reconstruído aqui.
+ * redigitar CNPJ ou Nosso Número. O Worker solicita o link, valida a allowlist
+ * de hosts oficiais e BAIXA o PDF imediatamente (o link oficial tem validade
+ * de 5 minutos e não é exposto ao navegador); o hook Skip valida
+ * tamanho/Content-Type/assinatura %PDF- e repassa o binário em base64.
  */
 export function requestBillPdf(payload: {
   environment: SantanderEnvironment

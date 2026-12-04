@@ -41,6 +41,7 @@ import {
   GatewayTestResponse,
   consultBillComplete,
   requestBillPdf,
+  BillPdfDownloadDiag,
   SantanderStatusResponse,
   BillConsultResponse,
   BillDetailResponse,
@@ -96,8 +97,10 @@ const billSchema = z.object({
 
 type BillFormValues = z.infer<typeof billSchema>
 
-/** Versão exibida nas telas (v0.0.18 — Etapa 06: segunda via oficial em PDF). */
-const APP_VERSION = '0.0.18'
+/** Versão exibida nas telas (v0.0.20 — PDF real: Worker baixa o arquivo e o
+ * backend Skip entrega o binário; o link de 5 min do Santander nunca é usado
+ * no navegador). */
+const APP_VERSION = '0.0.20'
 
 /** Valor monetário no formato brasileiro (ex.: 332.55 → "R$ 332,55"). */
 function formatBRL(value: string | number | null | undefined): string {
@@ -140,7 +143,7 @@ export default function SantanderView() {
   const [copiedJson, setCopiedJson] = useState(false)
   const [billIdUsed, setBillIdUsed] = useState<string | null>(null)
 
-  // ETAPA 06 (v0.0.18): PDF oficial — solicitação com os dados JÁ consultados.
+  // ETAPA 06 (v0.0.20): PDF oficial — solicitação com os dados JÁ consultados.
   const [pdfRequesting, setPdfRequesting] = useState(false)
   const [pdfStatus, setPdfStatus] = useState<'idle' | 'requesting' | 'ready' | 'error'>('idle')
   const [pdfResult, setPdfResult] = useState<BillPdfResponse | null>(null)
@@ -318,10 +321,11 @@ export default function SantanderView() {
   }
 
   /**
-   * ETAPA 06 (v0.0.18) — Solicita o PDF OFICIAL do Santander usando os dados
+   * ETAPA 06 (v0.0.20) — Solicita o PDF OFICIAL do Santander usando os dados
    * JÁ recuperados na consulta completa (convênio, Nosso Número e documento do
-   * pagador): o usuário não redigita nada. O link retornado (validado no
-   * Worker: https + domínio santander.com.br) é usado para visualizar/baixar.
+   * pagador): o usuário não redigita nada. O backend devolve o ARQUIVO REAL em
+   * base64 (o Worker baixa do link de 5 minutos imediatamente — o link nunca é
+   * exposto ao navegador). Um novo link é solicitado a cada clique.
    */
   async function onRequestBillPdf() {
     const sentBankNumber =
@@ -345,7 +349,7 @@ export default function SantanderView() {
         payer_document_number: completeResult?.combined?.payer_document || undefined,
       })
       setPdfResult(res)
-      if (res.success && res.pdf?.link) {
+      if (res.success && res.pdf?.content_base64) {
         setPdfStatus('ready')
         toast.success('PDF oficial do boleto pronto para visualizar/baixar.')
       } else {
@@ -363,22 +367,91 @@ export default function SantanderView() {
     }
   }
 
+  /** Decodifica o base64 validado pelo backend em Uint8Array (binário real). */
+  function pdfBytes(): Uint8Array<ArrayBuffer> | null {
+    const b64 = pdfResult?.pdf?.content_base64
+    if (!b64 || !pdfResult?.pdf?.signature_ok) return null
+    try {
+      const bin = window.atob(b64)
+      const bytes = new Uint8Array(new ArrayBuffer(bin.length))
+      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i)
+      // Assinatura %PDF- conferida também aqui, antes de qualquer uso.
+      if (
+        bytes.length < 5 ||
+        bytes[0] !== 0x25 ||
+        bytes[1] !== 0x50 ||
+        bytes[2] !== 0x44 ||
+        bytes[3] !== 0x46
+      ) {
+        return null
+      }
+      return bytes
+    } catch {
+      return null
+    }
+  }
+
+  function pdfFileName(): string {
+    const bankNumber =
+      completeResult?.simple?.bill?.bank_number ||
+      completeResult?.simple?.query?.bank_number_sent ||
+      'santander'
+    return 'boleto-' + bankNumber + '.pdf'
+  }
+
   function viewBillPdf() {
-    const link = pdfResult?.pdf?.link
-    if (!link) return
-    window.open(link, '_blank', 'noopener,noreferrer')
+    const bytes = pdfBytes()
+    if (!bytes) {
+      const msg =
+        'O PDF recebido do backend não passou na validação (assinatura %PDF-). Solicite novamente.'
+      setPdfStatus('error')
+      setPdfErrorMessage(msg)
+      toast.error(msg)
+      return
+    }
+    const blob = new Blob([bytes], { type: 'application/pdf' })
+    const url = URL.createObjectURL(blob)
+    window.open(url, '_blank', 'noopener,noreferrer')
+    setTimeout(() => URL.revokeObjectURL(url), 60_000)
   }
 
   function downloadBillPdf() {
-    const link = pdfResult?.pdf?.link
-    if (!link) return
+    const bytes = pdfBytes()
+    if (!bytes) {
+      const msg =
+        'O PDF recebido do backend não passou na validação (assinatura %PDF-). Solicite novamente.'
+      setPdfStatus('error')
+      setPdfErrorMessage(msg)
+      toast.error(msg)
+      return
+    }
+    const blob = new Blob([bytes], { type: 'application/pdf' })
+    const url = URL.createObjectURL(blob)
     const a = document.createElement('a')
-    a.href = link
-    a.download = 'boleto-' + (completeResult?.simple?.bill?.bank_number || 'santander') + '.pdf'
+    a.href = url
+    a.download = pdfFileName()
     a.rel = 'noopener'
     document.body.appendChild(a)
     a.click()
     a.remove()
+    setTimeout(() => URL.revokeObjectURL(url), 60_000)
+  }
+
+  /** Diagnóstico sanitizado (sem URL, SAS ou token) para exibir em tela. */
+  function pdfDiagSummary(diag: BillPdfDownloadDiag | null | undefined): string | null {
+    if (!diag) return null
+    const parts: string[] = []
+    if (diag.link_http_status !== null && diag.link_http_status !== undefined) {
+      parts.push('HTTP do link: ' + diag.link_http_status)
+    }
+    if (diag.download_http_status !== null && diag.download_http_status !== undefined) {
+      parts.push('HTTP do download: ' + diag.download_http_status)
+    }
+    if (diag.download_final_host) parts.push('domínio: ' + diag.download_final_host)
+    if (diag.link_has_authorization_params) parts.push('parâmetros de autorização: presentes')
+    else if (diag.link_has_query) parts.push('parâmetros de autorização: ausentes')
+    if (diag.storage_error_code) parts.push('erro do armazenamento: ' + diag.storage_error_code)
+    return parts.length ? parts.join(' · ') : null
   }
 
   return (
@@ -1100,7 +1173,7 @@ export default function SantanderView() {
                     </details>
                   )}
 
-                  {/* ETAPA 06 (v0.0.18) — Segunda via OFICIAL em PDF (dados já consultados). */}
+                  {/* ETAPA 06 (v0.0.20) — Segunda via OFICIAL em PDF (arquivo real, sem link). */}
                   {completeResult.simple?.success && (
                     <div className="rounded-lg bg-[#0d0d12] border border-zinc-800 p-3 space-y-2.5">
                       <div className="flex items-center gap-2">
@@ -1136,20 +1209,28 @@ export default function SantanderView() {
 
                       {pdfStatus === 'error' && pdfErrorMessage && (
                         <div
-                          className="p-2 rounded bg-red-950/20 border border-red-800/40 text-red-300 text-xs flex items-start gap-2"
+                          className="p-2 rounded bg-red-950/20 border border-red-800/40 text-red-300 text-xs space-y-1"
                           role="alert"
                         >
-                          <AlertTriangle
-                            className="h-3.5 w-3.5 shrink-0 mt-0.5"
-                            aria-hidden="true"
-                          />
-                          <span>{pdfErrorMessage}</span>
+                          <div className="flex items-start gap-2">
+                            <AlertTriangle
+                              className="h-3.5 w-3.5 shrink-0 mt-0.5"
+                              aria-hidden="true"
+                            />
+                            <span>{pdfErrorMessage}</span>
+                          </div>
+                          {pdfDiagSummary(pdfResult?.pdf?.download) && (
+                            <p className="font-mono text-[10px] text-red-400/80 break-all">
+                              {pdfDiagSummary(pdfResult?.pdf?.download)}
+                            </p>
+                          )}
                         </div>
                       )}
-                      {pdfStatus === 'ready' && pdfResult?.pdf?.link && (
-                        <p className="text-[11px] text-zinc-400 font-mono break-all">
-                          Link oficial validado ({pdfResult.pdf.link_host || 'santander.com.br'}) ·
-                          gerado em{' '}
+                      {pdfStatus === 'ready' && pdfResult?.pdf && (
+                        <p className="text-[11px] text-zinc-400 font-mono">
+                          PDF real ({(pdfResult.pdf.size_bytes / 1024).toFixed(0)} KB,{' '}
+                          {pdfResult.pdf.content_type || 'application/pdf'}) · domínio:{' '}
+                          {pdfResult.pdf.link_host || 'santander.com.br'} · gerado em{' '}
                           {pdfResult.pdf.generated_at
                             ? formatDateBR(pdfResult.pdf.generated_at)
                             : '—'}
@@ -1188,7 +1269,7 @@ export default function SantanderView() {
                           variant="outline"
                           size="sm"
                           onClick={viewBillPdf}
-                          disabled={pdfStatus !== 'ready' || !pdfResult?.pdf?.link}
+                          disabled={pdfStatus !== 'ready'}
                           aria-label="Visualizar o boleto em PDF em nova aba"
                           className="border-zinc-700 text-zinc-200 hover:text-white hover:bg-zinc-800 text-xs h-8 gap-1.5"
                         >
@@ -1200,7 +1281,7 @@ export default function SantanderView() {
                           variant="outline"
                           size="sm"
                           onClick={downloadBillPdf}
-                          disabled={pdfStatus !== 'ready' || !pdfResult?.pdf?.link}
+                          disabled={pdfStatus !== 'ready'}
                           aria-label="Baixar o boleto em PDF"
                           className="border-zinc-700 text-zinc-200 hover:text-white hover:bg-zinc-800 text-xs h-8 gap-1.5"
                         >
