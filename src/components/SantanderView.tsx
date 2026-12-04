@@ -36,11 +36,11 @@ import {
   saveSantanderConfig,
   testSantanderGateway,
   GatewayTestResponse,
-  consultSantanderBill,
-  consultSantanderBillDetail,
+  consultBillComplete,
   SantanderStatusResponse,
   BillConsultResponse,
   BillDetailResponse,
+  BillCompleteResult,
   SantanderEnvironment,
 } from '@/services/santander'
 import { toast } from 'sonner'
@@ -91,8 +91,8 @@ const billSchema = z.object({
 
 type BillFormValues = z.infer<typeof billSchema>
 
-/** Versão exibida nas telas (v0.0.13 — correções OpenAPI 3.0.3 oficial). */
-const APP_VERSION = '0.0.13'
+/** Versão exibida nas telas (v0.0.14 — parser detalhada aceita resposta na raiz + tela única). */
+const APP_VERSION = '0.0.14'
 
 export default function SantanderView() {
   const [status, setStatus] = useState<SantanderStatusResponse | null>(null)
@@ -104,16 +104,13 @@ export default function SantanderView() {
   const [testingGateway, setTestingGateway] = useState(false)
   const [gatewayResult, setGatewayResult] = useState<GatewayTestResponse | null>(null)
 
-  // Consulta de boleto
-  const [consultingBill, setConsultingBill] = useState(false)
-  const [billResult, setBillResult] = useState<BillConsultResponse | null>(null)
+  // v0.0.14: TELA ÚNICA de consulta — Nosso Número + 1 botão. O sistema executa
+  // a consulta simples homologada, compõe o Bill ID (beneficiaryCode.bankNumber)
+  // e executa a detalhada internamente; o usuário não informa Bill ID nem tipoConsulta.
+  const [consultingComplete, setConsultingComplete] = useState(false)
+  const [completeResult, setCompleteResult] = useState<BillCompleteResult | null>(null)
   const [copiedJson, setCopiedJson] = useState(false)
-  // Consulta DETALHADA (CORREÇÃO 03): pagador + linha digitável + código de barras
-  const [consultingDetail, setConsultingDetail] = useState(false)
-  const [detailResult, setDetailResult] = useState<BillDetailResponse | null>(null)
-  const [detailQuery, setDetailQuery] = useState<{ bankNumberSent: string; billId: string } | null>(
-    null,
-  )
+  const [billIdUsed, setBillIdUsed] = useState<string | null>(null)
 
   // v0.0.12: Produção é o ambiente padrão para administradores autorizados;
   // Sandbox permanece disponível para testes futuros.
@@ -170,9 +167,8 @@ export default function SantanderView() {
     loadStatus(environment)
     // Resultados anteriores pertencem ao outro ambiente: limpa ao trocar.
     setGatewayResult(null)
-    setBillResult(null)
-    setDetailResult(null)
-    setDetailQuery(null)
+    setCompleteResult(null)
+    setBillIdUsed(null)
   }, [environment])
 
   async function onSaveConfig(values: ConfigFormValues) {
@@ -258,36 +254,43 @@ export default function SantanderView() {
     }
   }
 
-  /** CORREÇÃO 03 — consulta detalhada GET /bills/{bill_id}?tipoConsulta=bankslip. */
-  async function onConsultBillDetail(values: BillFormValues) {
-    setConsultingDetail(true)
-    setDetailResult(null)
-    setDetailQuery(null)
+  /**
+   * v0.0.14 — ÚNICO botão: executa a consulta simples homologada, recupera
+   * beneficiaryCode e bankNumber retornados, compõe internamente o Bill ID
+   * (beneficiaryCode.bankNumber) e executa a consulta detalhada bankslip,
+   * combinando os dados das duas consultas.
+   */
+  async function onConsultBillComplete(values: BillFormValues) {
+    setConsultingComplete(true)
+    setCompleteResult(null)
+    setBillIdUsed(null)
     try {
-      const bankNumberSent = normalizeSentBankNumber(values.bank_number)
-      const beneficiary = (
+      const res = await consultBillComplete({
+        environment,
+        bank_number: values.bank_number,
+        beneficiary_code:
+          values.beneficiary_code || configForm.getValues('beneficiary_code') || undefined,
+      })
+      setCompleteResult(res)
+      const beneficiary =
+        res.simple?.bill?.beneficiary_code ||
         values.beneficiary_code ||
         configForm.getValues('beneficiary_code') ||
         ''
-      ).trim()
-      const billId = `${beneficiary}.${bankNumberSent}`
-      const res = await consultSantanderBillDetail({
-        bank_number: values.bank_number,
-        beneficiary_code: beneficiary,
-        environment,
-        tipo_consulta: 'bankslip',
-      })
-      setDetailResult(res)
-      setDetailQuery({ bankNumberSent, billId })
-      if (res.success) {
-        toast.success('Consulta detalhada concluída no Santander ' + envLabel + '!')
+      const sent = res.simple?.bill?.bank_number || res.simple?.query?.bank_number_sent || ''
+      if (beneficiary && sent) setBillIdUsed(`${beneficiary}.${sent}`)
+      if (res.simple?.success) {
+        toast.success('Boleto consultado no Santander ' + envLabel + '!')
       } else {
-        toast.error(res.message || 'Consulta detalhada sem dados do título.')
+        toast.error(res.simple?.message || 'Consulta simples sem dados do título.')
+      }
+      if (res.detail_warning) {
+        toast.info('Dados complementares não recuperados: ' + res.detail_warning)
       }
     } catch {
-      toast.error('Erro na chamada da consulta detalhada.')
+      toast.error('Erro na consulta completa do boleto.')
     } finally {
-      setConsultingDetail(false)
+      setConsultingComplete(false)
     }
   }
 
@@ -739,20 +742,18 @@ export default function SantanderView() {
           </div>
         </TabsContent>
 
-        {/* TAB 3: Consulta de Boleto */}
+        {/* TAB 3: Consulta de Boleto (v0.0.14 — TELA ÚNICA) */}
         <TabsContent value="query" className="space-y-4">
           <Card className="bg-[#121217] border-zinc-800 shadow-lg">
             <CardHeader>
               <CardTitle className="text-base font-semibold text-white flex items-center gap-2">
                 <Search className="h-4 w-4 text-orange-500" aria-hidden="true" />
-                Consulta Individual de Boleto ({envLabel})
+                Consultar Boleto Completo ({envLabel})
               </CardTitle>
               <CardDescription className="text-xs text-zinc-400">
-                Realiza requisição GET em{' '}
-                <span className="font-mono text-zinc-300">
-                  /collection_bill_management/v2/bills
-                </span>{' '}
-                usando beneficiaryCode e bankNumber com sanitização completa de dados.
+                Uma única consulta: o sistema executa a consulta simples homologada, compõe o Bill
+                ID (beneficiaryCode.bankNumber) e busca os dados complementares (pagador, linha
+                digitável e código de barras) automaticamente.
               </CardDescription>
             </CardHeader>
 
@@ -760,34 +761,23 @@ export default function SantanderView() {
               <Form {...billForm}>
                 <form
                   noValidate
-                  onSubmit={billForm.handleSubmit(onConsultBill)}
+                  onSubmit={billForm.handleSubmit(onConsultBillComplete)}
                   className="space-y-4 max-w-xl"
                 >
-                  <FormField
-                    control={billForm.control}
-                    name="beneficiary_code"
-                    render={({ field }) => (
-                      <FormItem>
-                        <FormLabel className="text-xs text-zinc-300">
-                          Código do Convênio (beneficiaryCode)
-                        </FormLabel>
-                        <FormControl>
-                          <Input
-                            placeholder="Herdado das configurações se vazio"
-                            inputMode="numeric"
-                            autoComplete="off"
-                            className="bg-[#181820] border-zinc-700/80 font-mono text-white placeholder:text-zinc-600 focus-visible:ring-orange-500"
-                            {...field}
-                          />
-                        </FormControl>
-                        <FormDescription className="text-[11px] text-zinc-500">
-                          Deixe em branco para usar o convênio salvo (
-                          {configForm.watch('beneficiary_code') || 'não configurado'}).
-                        </FormDescription>
-                        <FormMessage className="text-xs text-red-400" />
-                      </FormItem>
-                    )}
-                  />
+                  {/* Convênio preenchido automaticamente (somente leitura). */}
+                  <div className="flex flex-col gap-0.5">
+                    <span className="text-xs text-zinc-300">Código do Convênio</span>
+                    <Input
+                      readOnly
+                      aria-readonly="true"
+                      value={configForm.watch('beneficiary_code') || ''}
+                      placeholder="Definido nas Credenciais & Conexão"
+                      className="bg-[#181820] border-zinc-700/80 font-mono text-zinc-400 placeholder:text-zinc-600 cursor-default"
+                    />
+                    <span className="text-[11px] text-zinc-500">
+                      Preenchido automaticamente a partir das configurações do ambiente {envLabel}.
+                    </span>
+                  </div>
 
                   <FormField
                     control={billForm.control}
@@ -795,14 +785,14 @@ export default function SantanderView() {
                     render={({ field }) => (
                       <FormItem>
                         <FormLabel className="text-xs text-zinc-300">
-                          Nosso Número (bankNumber){' '}
+                          Nosso Número completo (bankNumber){' '}
                           <span className="text-orange-500" aria-hidden="true">
                             *
                           </span>
                         </FormLabel>
                         <FormDescription className="text-[11px] text-zinc-400">
-                          Aceita de 1 a 13 dígitos, com ou sem dígito verificador (ex.:
-                          0000000024350 ou 000000002533-0 → envia 0000000025330).
+                          Número COMPLETO com zeros à esquerda (ex.: 0000000024350); aceita de 1 a
+                          13 dígitos, com ou sem dígito verificador.
                         </FormDescription>
                         <FormControl>
                           <Input
@@ -820,44 +810,22 @@ export default function SantanderView() {
                     )}
                   />
 
+                  {/* ÚNICO botão — não pede Bill ID nem tipoConsulta. */}
                   <div className="flex flex-wrap gap-3">
                     <Button
                       type="submit"
-                      disabled={consultingBill}
+                      disabled={consultingComplete}
                       className="bg-orange-600 hover:bg-orange-500 text-white text-xs font-medium px-5 gap-2 shadow-[0_0_15px_rgba(234,88,12,0.3)]"
                     >
-                      {consultingBill ? (
+                      {consultingComplete ? (
                         <>
                           <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
-                          Consultando no Santander...
+                          Consultando boleto completo...
                         </>
                       ) : (
                         <>
                           <Search className="h-3.5 w-3.5" aria-hidden="true" />
-                          Consultar Boleto
-                        </>
-                      )}
-                    </Button>
-
-                    {/* CORREÇÃO 03 — consulta DETALHADA (tipoConsulta=bankslip):
-                        pagador, linha digitável e código de barras. */}
-                    <Button
-                      type="button"
-                      disabled={consultingDetail}
-                      onClick={() => {
-                        billForm.handleSubmit(onConsultBillDetail)()
-                      }}
-                      className="bg-zinc-800 hover:bg-zinc-700 text-white text-xs font-medium px-5 gap-2 border border-zinc-700"
-                    >
-                      {consultingDetail ? (
-                        <>
-                          <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
-                          Consultando detalhes...
-                        </>
-                      ) : (
-                        <>
-                          <Info className="h-3.5 w-3.5" aria-hidden="true" />
-                          Consulta Detalhada
+                          Consultar Boleto Completo
                         </>
                       )}
                     </Button>
@@ -865,31 +833,31 @@ export default function SantanderView() {
                 </form>
               </Form>
 
-              {/* Resultado estruturado da consulta */}
-              {billResult && (
+              {/* Resultado combinado (simples + detalhada) */}
+              {completeResult && (
                 <div className="mt-6 pt-4 border-t border-zinc-800 space-y-3">
                   <div className="flex items-center justify-between">
-                    <div className="flex items-center gap-2">
+                    <div className="flex items-center gap-2 flex-wrap">
                       <Badge
                         variant="outline"
                         className={`text-[10px] font-mono ${
-                          billResult.success
+                          completeResult.simple?.success
                             ? 'border-emerald-600 text-emerald-400 bg-emerald-950/20'
                             : 'border-amber-600 text-amber-400 bg-amber-950/20'
                         }`}
                       >
-                        {billResult.success
+                        {completeResult.simple?.success
                           ? 'HTTP 200 — consulta concluída'
-                          : billResult.error_code || 'Erro na consulta'}
+                          : completeResult.simple?.error_code || 'Consulta simples sem dados'}
                       </Badge>
-                      {billResult.success && billResult.overdue && (
+                      {completeResult.simple?.success && completeResult.simple.overdue && (
                         <Badge className="bg-red-950/40 border border-red-500/40 text-red-300 font-mono text-[10px]">
                           Ativo e vencido
                         </Badge>
                       )}
-                      {billResult.query?.bank_number_sent && (
+                      {billIdUsed && (
                         <span className="text-[11px] text-zinc-500 font-mono">
-                          Número enviado ao Santander: {billResult.query.bank_number_sent}
+                          Bill ID composto: {billIdUsed}
                         </span>
                       )}
                       <span className="text-xs font-medium text-white">
@@ -901,7 +869,7 @@ export default function SantanderView() {
                       type="button"
                       variant="outline"
                       size="sm"
-                      onClick={() => copyResultToClipboard(billResult)}
+                      onClick={() => copyResultToClipboard(completeResult)}
                       className="border-zinc-800 text-zinc-300 hover:text-white hover:bg-zinc-800 text-xs h-8 gap-1.5"
                     >
                       {copiedJson ? (
@@ -918,189 +886,141 @@ export default function SantanderView() {
                     </Button>
                   </div>
 
-                  {billResult.success && billResult.bill ? (
+                  {completeResult.simple?.success && completeResult.simple.bill ? (
                     <dl className="grid grid-cols-1 sm:grid-cols-2 gap-x-6 gap-y-2 p-3 rounded-lg bg-[#0d0d12] border border-zinc-800 text-xs">
                       <BillField
                         label="Nosso Número (enviado ao Santander)"
-                        value={billResult.bill.bank_number}
-                      />
-                      <BillField
-                        label="Seu Número (clientNumber)"
-                        value={billResult.bill.client_number}
-                      />
-                      <BillField label="Bill ID" value={billResult.bill.bill_id} />
-                      <BillField
-                        label="Documento do beneficiário"
-                        value={billResult.bill.document_number_beneficiary}
+                        value={completeResult.simple.bill.bank_number}
                       />
                       <BillField
                         label="Convênio (beneficiaryCode)"
-                        value={billResult.bill.beneficiary_code}
+                        value={completeResult.simple.bill.beneficiary_code}
                       />
                       <BillField
-                        label="Controle do participante"
-                        value={billResult.bill.participant_code}
+                        label="Data de emissão"
+                        value={completeResult.simple.bill.issue_date}
                       />
-                      <BillField label="Data de emissão" value={billResult.bill.issue_date} />
-                      <BillField label="Vencimento" value={billResult.bill.due_date} />
-                      <BillField label="Valor nominal" value={billResult.bill.nominal_value} />
+                      <BillField label="Vencimento" value={completeResult.combined.due_date} />
+                      <BillField
+                        label="Valor nominal"
+                        value={completeResult.combined.nominal_value}
+                      />
                       <BillField
                         label="Situação"
                         value={
-                          billResult.bill.status
-                            ? billResult.bill.status_complement
-                              ? `${billResult.bill.status} — ${billResult.bill.status_complement}`
-                              : billResult.bill.status
+                          completeResult.combined.status
+                            ? completeResult.simple.bill.status_complement
+                              ? `${completeResult.combined.status} — ${completeResult.simple.bill.status_complement}`
+                              : completeResult.combined.status
                             : null
                         }
                       />
-                      <BillField label="Valor pago" value={billResult.bill.paid_value} />
+                      <BillField label="Valor pago" value={completeResult.combined.paid_value} />
                       <BillField
-                        label="Juros (interestValue)"
-                        value={billResult.bill.interest_value}
+                        label="Carteira (portfolio)"
+                        value={completeResult.combined.portfolio}
                       />
                       <BillField
-                        label="Desconto (discountValue)"
-                        value={billResult.bill.discount_value}
+                        label="Nome do pagador"
+                        value={completeResult.combined.payer_name}
                       />
                       <BillField
-                        label="Abatimento (deductionValue)"
-                        value={billResult.bill.deduction_value}
+                        label="CPF/CNPJ do pagador"
+                        value={
+                          completeResult.combined.payer_document
+                            ? `${completeResult.combined.payer_document_type || 'Documento'}: ${completeResult.combined.payer_document}`
+                            : null
+                        }
                       />
-                      {billResult.bill.return_code && (
-                        <BillField label="Código de retorno" value={billResult.bill.return_code} />
+                      <BillField
+                        label="Linha Digitável"
+                        value={completeResult.combined.digitable_line}
+                      />
+                      <BillField
+                        label="Código de Barras"
+                        value={completeResult.combined.bar_code}
+                      />
+                      <BillField
+                        label="Seu Número (clientNumber)"
+                        value={completeResult.simple.bill.client_number}
+                      />
+                      <BillField
+                        label="Documento do beneficiário"
+                        value={completeResult.simple.bill.document_number_beneficiary}
+                      />
+                      <BillField
+                        label="Controle do participante"
+                        value={completeResult.simple.bill.participant_code}
+                      />
+                      {completeResult.simple.bill.return_code && (
+                        <BillField
+                          label="Código de retorno"
+                          value={completeResult.simple.bill.return_code}
+                        />
                       )}
                     </dl>
                   ) : (
                     <div className="p-2.5 rounded bg-amber-950/20 border border-amber-800/40 text-amber-300 text-xs flex items-start gap-2">
                       <Info className="h-4 w-4 shrink-0 mt-0.5" aria-hidden="true" />
                       <span>
-                        {billResult.message ||
+                        {completeResult.simple?.message ||
                           'Não foi possível obter os dados do boleto para os parâmetros informados.'}
                       </span>
                     </div>
                   )}
 
-                  {!billResult.success && billResult.gateway?.trace_id && (
+                  {/* Dados complementares não recuperados — preserva os da simples. */}
+                  {completeResult.detail_warning && (
+                    <div className="p-2.5 rounded bg-amber-950/20 border border-amber-800/40 text-amber-300 text-xs flex items-start gap-2">
+                      <Info className="h-4 w-4 shrink-0 mt-0.5" aria-hidden="true" />
+                      <span>
+                        Dados complementares (pagador, linha digitável, código de barras) não foram
+                        recuperados: {completeResult.detail_warning}
+                        {completeResult.detail_error_code
+                          ? ' (' + completeResult.detail_error_code + ')'
+                          : ''}
+                      </span>
+                    </div>
+                  )}
+
+                  {!completeResult.simple?.success && completeResult.simple?.gateway?.trace_id && (
                     <p className="text-[11px] text-zinc-500 font-mono">
-                      trace_id: {billResult.gateway.trace_id}
+                      trace_id: {completeResult.simple.gateway.trace_id}
                     </p>
+                  )}
+
+                  {/* Diagnóstico da detalhada (JSON original sanitizado) */}
+                  {completeResult.detail && (
+                    <details className="rounded-lg bg-[#08080b] border border-zinc-800 p-3">
+                      <summary className="cursor-pointer text-xs text-zinc-300 font-medium select-none">
+                        Diagnóstico — JSON original da consulta detalhada (sanitizado)
+                      </summary>
+                      <div className="mt-2 space-y-1 text-[11px] font-mono text-zinc-400">
+                        <p>HTTP: {completeResult.detail.http_status ?? '—'}</p>
+                        <p>returnCode: {completeResult.detail.return_code || '—'}</p>
+                        <p>
+                          mensagem:{' '}
+                          {completeResult.detail.sanitized_message ||
+                            completeResult.detail.message ||
+                            '—'}
+                        </p>
+                        <p>duração da consulta: {completeResult.detail.duration_ms ?? '—'} ms</p>
+                      </div>
+                      <pre className="mt-2 text-xs font-mono text-zinc-300 whitespace-pre-wrap break-all">
+                        {JSON.stringify(
+                          completeResult.detail.sanitized_json ?? completeResult.detail,
+                          null,
+                          2,
+                        )}
+                      </pre>
+                    </details>
                   )}
 
                   <div className="relative rounded-lg bg-[#08080b] border border-zinc-800 p-3 overflow-x-auto max-h-96">
                     <pre className="text-xs font-mono text-zinc-300 whitespace-pre">
-                      {JSON.stringify(billResult, null, 2)}
+                      {JSON.stringify(completeResult, null, 2)}
                     </pre>
                   </div>
-                </div>
-              )}
-
-              {/* CORREÇÃO 03/04 — consulta detalhada + diagnóstico do JSON sanitizado */}
-              {detailResult && (
-                <div className="mt-6 pt-4 border-t border-zinc-800 space-y-3">
-                  <div className="flex items-center justify-between">
-                    <div className="flex items-center gap-2">
-                      <Badge
-                        variant="outline"
-                        className={`text-[10px] font-mono ${
-                          detailResult.success
-                            ? 'border-emerald-600 text-emerald-400 bg-emerald-950/20'
-                            : 'border-amber-600 text-amber-400 bg-amber-950/20'
-                        }`}
-                      >
-                        {detailResult.success
-                          ? 'HTTP 200 — consulta detalhada concluída'
-                          : detailResult.error_code || 'Erro na consulta detalhada'}
-                      </Badge>
-                      <span className="text-xs font-medium text-white">
-                        Consulta Detalhada (tipoConsulta=bankslip)
-                      </span>
-                    </div>
-                    <Button
-                      type="button"
-                      variant="outline"
-                      size="sm"
-                      onClick={() => copyResultToClipboard(detailResult)}
-                      className="border-zinc-800 text-zinc-300 hover:text-white hover:bg-zinc-800 text-xs h-8 gap-1.5"
-                    >
-                      <Copy className="h-3.5 w-3.5" aria-hidden="true" />
-                      <span>Copiar JSON</span>
-                    </Button>
-                  </div>
-
-                  {detailQuery && (
-                    <p className="text-[11px] text-zinc-500 font-mono">
-                      bill_id consultado:{' '}
-                      <strong className="text-zinc-300">{detailQuery.billId}</strong>{' '}
-                      (beneficiaryCode.bankNumber — número enviado: {detailQuery.bankNumberSent})
-                    </p>
-                  )}
-
-                  {detailResult.success && detailResult.bill ? (
-                    <dl className="grid grid-cols-1 sm:grid-cols-2 gap-x-6 gap-y-2 p-3 rounded-lg bg-[#0d0d12] border border-zinc-800 text-xs">
-                      <BillField label="Nome do pagador" value={detailResult.bill.payer?.name} />
-                      <BillField
-                        label="CPF/CNPJ do pagador"
-                        value={
-                          detailResult.bill.payer?.document_number
-                            ? `${detailResult.bill.payer?.document_type || 'Documento'}: ${detailResult.bill.payer?.document_number}`
-                            : null
-                        }
-                      />
-                      <BillField
-                        label="Linha Digitável"
-                        value={detailResult.bill.bankslip?.digitable_line}
-                      />
-                      <BillField
-                        label="Código de Barras"
-                        value={detailResult.bill.bankslip?.bar_code}
-                      />
-                      <BillField label="Nosso Número" value={detailResult.bill.bank_number} />
-                      <BillField
-                        label="Convênio (beneficiaryCode)"
-                        value={detailResult.bill.beneficiary_code}
-                      />
-                      <BillField label="Vencimento" value={detailResult.bill.due_date} />
-                      <BillField label="Valor nominal" value={detailResult.bill.nominal_value} />
-                      <BillField
-                        label="Situação"
-                        value={
-                          detailResult.bill.status
-                            ? detailResult.bill.status_complement
-                              ? `${detailResult.bill.status} — ${detailResult.bill.status_complement}`
-                              : detailResult.bill.status
-                            : null
-                        }
-                      />
-                      <BillField label="Valor pago" value={detailResult.bill.paid_value} />
-                    </dl>
-                  ) : (
-                    <div className="p-2.5 rounded bg-amber-950/20 border border-amber-800/40 text-amber-300 text-xs flex items-start gap-2">
-                      <Info className="h-4 w-4 shrink-0 mt-0.5" aria-hidden="true" />
-                      <span>
-                        {detailResult.message ||
-                          'O Santander não retornou dados detalhados para este boleto.'}
-                      </span>
-                    </div>
-                  )}
-
-                  {/* CORREÇÃO 04 — diagnóstico do JSON original sanitizado */}
-                  <details className="rounded-lg bg-[#08080b] border border-zinc-800 p-3">
-                    <summary className="cursor-pointer text-xs text-zinc-300 font-medium select-none">
-                      Diagnóstico — JSON original recebido do Santander (sanitizado)
-                    </summary>
-                    <div className="mt-2 space-y-1 text-[11px] font-mono text-zinc-400">
-                      <p>HTTP: {detailResult.http_status ?? '—'}</p>
-                      <p>returnCode: {detailResult.return_code || '—'}</p>
-                      <p>
-                        mensagem: {detailResult.sanitized_message || detailResult.message || '—'}
-                      </p>
-                      <p>duração da consulta: {detailResult.duration_ms ?? '—'} ms</p>
-                    </div>
-                    <pre className="mt-2 text-xs font-mono text-zinc-300 whitespace-pre-wrap break-all">
-                      {JSON.stringify(detailResult.sanitized_json ?? detailResult, null, 2)}
-                    </pre>
-                  </details>
                 </div>
               )}
             </CardContent>

@@ -1,4 +1,4 @@
-// src/services/santander.ts (v0.0.13)
+// src/services/santander.ts (v0.0.14)
 // Serviço do painel para a integração Santander (Skip Cloud -> Cloudflare Worker mTLS).
 // Cada ambiente (sandbox | production) tem linha própria em santander_configs, com
 // dados, status, token e logs independentes. Em Produção, Client ID/Secret ficam só
@@ -302,4 +302,94 @@ export function consultSantanderBillDetail(params: {
     method: 'POST',
     body: JSON.stringify(params),
   })
+}
+
+/** Resultado combinado simples+detalhado (v0.0.14 — tela única de consulta). */
+export interface BillCompleteResult {
+  simple: BillConsultResponse | null
+  detail: BillDetailResponse | null
+  combined: {
+    payer_name: string | null
+    payer_document: string | null
+    payer_document_type: string | null
+    nominal_value: string | null
+    due_date: string | null
+    status: string | null
+    paid_value: string | null
+    portfolio: string | null
+    digitable_line: string | null
+    bar_code: string | null
+  }
+  /** null = tudo bem; string = motivo pelo qual os complementares falharam. */
+  detail_warning: string | null
+  detail_error_code: string | null
+}
+
+/**
+ * v0.0.14 — fluxo da tela única: consulta simples homologada → Bill ID
+ * (beneficiaryCode.bankNumber) → consulta detalhada tipoConsulta=bankslip →
+ * combinação dos dados. Se a detalhada falhar, preserva os dados da simples e
+ * sinaliza que os complementares não foram recuperados.
+ */
+export async function consultBillComplete(params: {
+  environment: SantanderEnvironment
+  bank_number: string
+  beneficiary_code?: string
+}): Promise<BillCompleteResult> {
+  // 1) Consulta simples (já homologada em Produção).
+  let simple: BillConsultResponse | null = null
+  try {
+    simple = await consultSantanderBill(params)
+  } catch {
+    simple = null
+  }
+
+  // 2) beneficiaryCode e bankNumber retornados; Bill ID = beneficiaryCode.bankNumber.
+  const returnedBeneficiary = simple?.bill?.beneficiary_code || params.beneficiary_code || ''
+  const returnedBankNumber = simple?.bill?.bank_number || params.bank_number || ''
+  const billId =
+    returnedBeneficiary && returnedBankNumber
+      ? `${returnedBeneficiary}.${returnedBankNumber}`
+      : null
+
+  // 3) Consulta detalhada — mesmo sem a simples OK, tenta com o que o usuário digitou.
+  let detail: BillDetailResponse | null = null
+  try {
+    detail = await consultSantanderBillDetail({
+      environment: params.environment,
+      bank_number: returnedBankNumber || params.bank_number,
+      beneficiary_code: returnedBeneficiary || params.beneficiary_code,
+      tipo_consulta: 'bankslip',
+    })
+  } catch {
+    detail = null
+  }
+
+  const detailOk = Boolean(detail?.success && detail.bill)
+  const detailWarning = detailOk
+    ? null
+    : detail?.message ||
+      'Não foi possível recuperar os dados complementares (pagador, linha digitável, código de barras).'
+
+  const combined = {
+    payer_name: detail?.bill?.payer?.name || null,
+    payer_document: detail?.bill?.payer?.document_number || null,
+    payer_document_type: detail?.bill?.payer?.document_type || null,
+    nominal_value: detail?.bill?.nominal_value || simple?.bill?.nominal_value || null,
+    due_date: detail?.bill?.due_date || simple?.bill?.due_date || null,
+    status: detail?.bill?.status || simple?.bill?.status || null,
+    paid_value: detail?.bill?.paid_value || simple?.bill?.paid_value || null,
+    portfolio:
+      detail?.bill?.bankslip?.portfolio != null ? String(detail.bill.bankslip.portfolio) : null,
+    digitable_line: detail?.bill?.bankslip?.digitable_line || null,
+    bar_code: detail?.bill?.bankslip?.bar_code || null,
+  }
+
+  return {
+    simple,
+    detail,
+    combined,
+    detail_warning: detailWarning,
+    detail_error_code: detail?.error_code || null,
+  }
 }

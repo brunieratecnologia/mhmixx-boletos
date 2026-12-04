@@ -408,6 +408,10 @@ routerAdd('POST', '/backend/v1/santander/consult-bill', (e) => {
   const returnCode = sanitizeText(content.returnCode) || null
   const returnOk = Boolean(returnCode && String(returnCode).indexOf('000') === 0)
 
+  // v0.0.14 — validação da identidade do boleto retornado vs. solicitado.
+  const returnedBankNumber = sanitizeText(content.bankNumber) || ''
+  const identityOk = !returnedBankNumber || returnedBankNumber === bankNumber
+
   // documentNumber do BankSlipSimpleResponse é o documento do BENEFICIÁRIO.
   const beneficiaryDoc = String(content.documentNumber || '').trim()
 
@@ -582,8 +586,29 @@ routerAdd('POST', '/backend/v1/santander/bill-detail', (e) => {
     return Number.isFinite(n) ? n : null
   }
 
+  /**
+   * v0.0.14 — CORREÇÃO BILL_NOT_IN_CONTENT: a resposta da consulta detalhada
+   * (exemplos oficiais BankSlipSimpleResponseExample2..6 do OpenAPI 3.0.3) vem
+   * DIRETAMENTE NA RAIZ do JSON (bankslipData, payerData, guarantorData…), sem
+   * _content. Ordem de aceitação: (1) raiz; (2) _content objeto; (3) _content
+   * array. Só conclui "não localizado" quando nenhum formato tiver dados.
+   */
   function extractContentRecords(bill) {
     if (!bill || typeof bill !== 'object') return []
+    var rootKeys = [
+      'bankslipData',
+      'payerData',
+      'guarantorData',
+      'bankNumber',
+      'dueDate',
+      'nominalValue',
+      'status',
+      'beneficiaryCode',
+    ]
+    for (var i = 0; i < rootKeys.length; i++) {
+      var v = bill[rootKeys[i]]
+      if (v !== undefined && v !== null && v !== '') return [bill]
+    }
     const content = bill._content
     if (Array.isArray(content)) {
       return content.filter(function (c) {
@@ -592,6 +617,49 @@ routerAdd('POST', '/backend/v1/santander/bill-detail', (e) => {
     }
     if (content && typeof content === 'object') return [content]
     return []
+  }
+
+  /** Mascara documentos (CPF/CNPJ) e dados pessoais no JSON de diagnóstico. */
+  function maskSensitive(text) {
+    let out = String(text)
+    out = out.replace(/\b(\d{11})(\.\d|(?!\d))\b/g, function (_, doc) {
+      return '***' + doc.slice(-4)
+    })
+    out = out.replace(/\b(\d{14})(?!\d)/g, function (_, doc) {
+      return '***' + doc.slice(-4)
+    })
+    out = out.replace(
+      /("(?:payerName|payerEmail|payerAddress|payerNeighborhood|payerCounty|payerZipCode|payerDocumentNumber|guarantorName|guarantorDocumentNumber|name|documentNumber)"\s*:\s*)("(?:[^"\\]|\\.)*")/g,
+      '$1"[redigido]"',
+    )
+    return out
+  }
+
+  /**
+   * v0.0.14 — diagnóstico sanitizado do JSON ORIGINAL do Santander, disponível
+   * MESMO QUANDO a normalização falha. Mascara documentos, dados pessoais,
+   * credenciais e tokens; nunca registra conteúdo bancário bruto nos logs.
+   */
+  function sanitizeDiagnostics(rawBody) {
+    let text = ''
+    try {
+      text = typeof rawBody === 'string' ? rawBody : JSON.stringify(rawBody)
+    } catch (_) {
+      return null
+    }
+    if (!text || text === 'undefined') return null
+    let out = maskSensitive(text)
+    out = out
+      .replace(/<[^>]*>/g, ' ')
+      .replace(/Bearer\s+[\w.~+/-]+=*/gi, 'Bearer [redigido]')
+      .replace(
+        /(access_token|client_secret|token)["']?\s*[:=]\s*["']?[^"'\s,&}]+/gi,
+        '$1=[redigido]',
+      )
+      .replace(/[\u0000-\u001f\u007f]+/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+    return out.length > 6000 ? out.slice(0, 6000) + '… [truncado]' : out
   }
 
   function normalizeBankNumber(raw) {
@@ -737,9 +805,10 @@ routerAdd('POST', '/backend/v1/santander/bill-detail', (e) => {
   }
 
   const gwStatus = gwRes.statusCode
+  const gwRaw = String(gwRes.raw || '')
   let gwBody = null
   try {
-    gwBody = JSON.parse(gwRes.raw || '')
+    gwBody = JSON.parse(gwRaw)
   } catch (_) {
     gwBody = null
   }
@@ -794,17 +863,50 @@ routerAdd('POST', '/backend/v1/santander/bill-detail', (e) => {
 
   const billEnvelope = gwBody.bill && typeof gwBody.bill === 'object' ? gwBody.bill : {}
   const records = extractContentRecords(billEnvelope)
+  const rawJson = sanitizeDiagnostics(gwRaw)
 
+  // v0.0.14: falha de normalização TAMBÉM entrega diagnóstico sanitizado.
   if (records.length === 0) {
+    writeLog({
+      environment: environment,
+      status: 'warning',
+      httpStatus: gwStatus,
+      duration: duration,
+      authEmail: auth.email || 'admin',
+      summary:
+        'Consulta detalhada HTTP ' +
+        gwStatus +
+        ' sem dados reconhecidos (raiz/_content) — título não localizado.',
+      errorMessage: null,
+      details: {
+        bill_id: billId,
+        bank_number_sent: bankNumber,
+        tipo_consulta: tipoConsulta,
+        content_records: 0,
+      },
+    })
     return e.json(200, {
       success: false,
       error_code: 'BILL_NOT_IN_CONTENT',
       message:
-        'HTTP 200 recebido, mas nenhum registro veio em _content na consulta detalhada — título não localizado.',
+        'HTTP ' +
+        gwStatus +
+        ' recebido, mas nenhum dado do título foi reconhecido nem na raiz nem em _content — título não localizado.',
       environment: environment,
       bill_id: billId,
       tipo_consulta: tipoConsulta,
+      http_status: gwStatus,
+      return_code:
+        sanitizeText(billEnvelope.returnCode) ||
+        sanitizeText(billEnvelope._content && billEnvelope._content.returnCode) ||
+        null,
+      sanitized_message: sanitizeText(gwBody.error),
+      sanitized_json: rawJson,
       duration_ms: duration,
+      gateway: {
+        http_status: gwStatus,
+        elapsed_ms: sanitizeNumber(gwBody.elapsed_ms),
+      },
     })
   }
 
@@ -815,6 +917,11 @@ routerAdd('POST', '/backend/v1/santander/bill-detail', (e) => {
     content.bankslipData && typeof content.bankslipData === 'object' ? content.bankslipData : {}
   const returnCode = sanitizeText(content.returnCode) || null
   const returnOk = Boolean(returnCode && String(returnCode).indexOf('000') === 0)
+
+  // v0.0.14: valida a identidade do boleto retornado (bankNumber deve bater
+  // com o consultado) e o returnCode do conteúdo.
+  const returnedBankNumber = sanitizeText(content.bankNumber) || ''
+  const identityOk = !returnedBankNumber || returnedBankNumber === bankNumber
 
   // Tipo de documento do pagador no exemplo oficial: 1 = CPF, 2 = CNPJ.
   const docTypeCode = String(payerData.payerDocumentType || '').trim()
@@ -862,6 +969,14 @@ routerAdd('POST', '/backend/v1/santander/bill-detail', (e) => {
       document_kind: sanitizeText(bankslipData.documentKind),
     },
     records_returned: records.length,
+    identity_ok: identityOk,
+    identity_note: identityOk
+      ? null
+      : 'Atenção: o bankNumber retornado (' +
+        returnedBankNumber +
+        ') difere do Nosso Número consultado (' +
+        bankNumber +
+        ').',
   }
 
   writeLog({
