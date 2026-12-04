@@ -37,6 +37,9 @@ const SANTANDER_PROD_BILL_DETAIL_URL =
 const SANTANDER_PROD_TOKEN_URL = 'https://trust-open.api.santander.com.br/auth/oauth/v2/token'
 const SANTANDER_PROD_BILLS_URL =
   'https://trust-open.api.santander.com.br/collection_bill_management/v2/bills'
+// --- Etapa 06: segunda via OFICIAL em PDF (POST /bills/{bill_id}/bank_slips) ---
+const SANTANDER_PROD_BILL_PDF_URL =
+  'https://trust-open.api.santander.com.br/collection_bill_management/v2/bills/'
 
 const ROUTE_TOKEN = '/auth/token'
 const ROUTE_BILLS = '/bills'
@@ -44,6 +47,7 @@ const ROUTE_BILL_DETAIL = '/bill-detail'
 const ROUTE_PROD_TOKEN = '/production/auth/token'
 const ROUTE_PROD_BILLS = '/production/bills'
 const ROUTE_PROD_BILL_DETAIL = '/production/bill-detail'
+const ROUTE_PROD_BILL_PDF = '/production/bill-pdf'
 
 // Renova o token 60 segundos antes de expirar.
 const REFRESH_MARGIN_MS = 60_000
@@ -67,6 +71,9 @@ const BANK_NUMBER_PATTERN = /^\d{1,13}$/
 // Produção usa o MESMO schema oficial BankNumber (1 a 13 dígitos).
 const BANK_NUMBER_PROD_PATTERN = /^\d{1,13}$/
 const BENEFICIARY_CODE_PATTERN = /^\d{1,9}$/
+// Etapa 06: validação de segurança do link do PDF — somente https + domínio
+// oficial do Santander. Nada fora disso é repassado ao backend.
+const PDF_LINK_ALLOWED_SUFFIX = '.santander.com.br'
 
 // --- Cache em memória, SEPARADO por ambiente (nada compartilhado) ---
 // Sandbox: vive apenas enquanto a instância do Worker estiver ativa.
@@ -75,6 +82,215 @@ let pendingRequest = null // evita várias chamadas simultâneas ao Santander Sa
 // Produção (Etapa 04): cache independente; falha de produção não afeta o Sandbox.
 let cachedProdToken = null
 let pendingProdRequest = null
+
+// ==========================================================================
+// ETAPA 06 — Segunda via OFICIAL em PDF (Produção)
+// Operação oficial (OpenAPI 3.0.3): POST /bills/{bill_id}/bank_slips
+//   - bill_id = BillIdPDF = "<BankNumber>.<BeneficiaryCode>" (ordem INVERTIDA
+//     em relação à consulta detalhada, que usa BeneficiaryCode.BankNumber).
+//   - corpo: { "payerDocumentNumber": <integer/int64, maxLength 15> }.
+// O Worker NÃO baixa nem reconstrói o PDF: valida o link retornado (https +
+// domínio oficial Santander) e o repassa ao backend Skip, que o entrega ao
+// painel. Nenhum token/credencial aparece em respostas ou erros.
+// ==========================================================================
+async function handleProdBillPdf(request, env) {
+  const startedAt = Date.now()
+
+  let body = null
+  try {
+    body = await request.json()
+  } catch {
+    body = null
+  }
+  const bankNumber = String((body && (body.bankNumber || body.bank_number)) || '').trim()
+  const beneficiaryCode = String(
+    (body && (body.beneficiaryCode || body.beneficiary_code)) || '',
+  ).trim()
+  const payerDocument = String(
+    (body && (body.payerDocumentNumber || body.payer_document_number)) || '',
+  ).trim()
+
+  if (!BANK_NUMBER_PROD_PATTERN.test(bankNumber)) {
+    return json(
+      {
+        ok: false,
+        error_stage: 'validation',
+        error:
+          'Parâmetro bankNumber inválido: informe o Nosso Número em dígitos, de 1 a 13 posições (ex.: 0000000024350).',
+      },
+      400,
+    )
+  }
+  if (!BENEFICIARY_CODE_PATTERN.test(beneficiaryCode)) {
+    return json(
+      {
+        ok: false,
+        error_stage: 'validation',
+        error: 'Parâmetro beneficiaryCode inválido: informe o convênio em dígitos.',
+      },
+      400,
+    )
+  }
+  // CPF 11 ou CNPJ 14 dígitos; aceita o CNPJ de 15 posições com zero residual à
+  // esquerda devolvido pela consulta — o backend Skip normaliza antes de chamar.
+  if (!(/^\d{11}$/.test(payerDocument) || /^\d{14,15}$/.test(payerDocument))) {
+    return json(
+      {
+        ok: false,
+        error_stage: 'validation',
+        error:
+          'Parâmetro payerDocumentNumber inválido: informe o CPF (11) ou CNPJ (14) do pagador, somente dígitos.',
+      },
+      400,
+    )
+  }
+
+  // Garante o Access Token de Produção (mesmo fluxo interno da /production/auth/token).
+  const tokenOutcome = await getProdTokenStatus(env)
+  if (!tokenOutcome.body || tokenOutcome.body.ok !== true) {
+    return json(
+      { ok: false, error_stage: 'token', ...(tokenOutcome.body || {}) },
+      tokenOutcome.status || 502,
+    )
+  }
+
+  // BillIdPDF do OpenAPI: BankNumber.BeneficiaryCode (NÃO BeneficiaryCode.BankNumber).
+  const billIdPdf = bankNumber + '.' + beneficiaryCode
+  const target = SANTANDER_PROD_BILL_PDF_URL + encodeURIComponent(billIdPdf) + '/bank_slips'
+
+  let upstream
+  try {
+    upstream = await env.MTLS_CERT.fetch(target, {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer ' + cachedProdToken.value,
+        'X-Application-Key': env.SANTANDER_PROD_CLIENT_ID,
+        Accept: 'application/json',
+        'Content-Type': 'application/json',
+      },
+      // payerDocumentNumber é integer/int64 (maxLength 15) no OpenAPI oficial.
+      body: JSON.stringify({ payerDocumentNumber: Number(payerDocument) }),
+      redirect: 'manual',
+    })
+  } catch (err) {
+    return json(
+      {
+        ok: false,
+        http_status: null,
+        error_stage: 'transport',
+        error: 'Falha de transporte TLS com o Santander (sem resposta HTTP).',
+        transport_message: sanitize(err && err.message, env),
+        elapsed_ms: Date.now() - startedAt,
+      },
+      502,
+    )
+  }
+
+  const elapsedMs = Date.now() - startedAt
+  const httpStatus = upstream.status
+  const base = {
+    http_status: httpStatus,
+    elapsed_ms: elapsedMs,
+    ...extractTraceId(upstream.headers),
+  }
+
+  if (httpStatus >= 300 && httpStatus < 400) {
+    return json(
+      {
+        ok: false,
+        http_status: null,
+        ...base,
+        error_stage: 'redirect',
+        error: `Redirecionamento HTTP ${httpStatus} bloqueado: o gateway não segue redirecionamentos do Santander.`,
+        location_host: locationHost(upstream.headers.get('location')),
+      },
+      502,
+    )
+  }
+
+  if (!upstream.ok) {
+    const details = await readErrorDetails(upstream, env)
+    return json(
+      {
+        ok: false,
+        http_status: null,
+        ...base,
+        error_stage: 'http',
+        error: `O Santander recusou a solicitação do PDF (HTTP ${httpStatus}).`,
+        ...details,
+      },
+      502,
+    )
+  }
+
+  let data
+  try {
+    data = await upstream.json()
+  } catch {
+    return json(
+      {
+        ok: false,
+        http_status: null,
+        ...base,
+        error_stage: 'response',
+        error: 'Resposta da solicitação de PDF do Santander não é JSON válido.',
+      },
+      502,
+    )
+  }
+
+  // O Santander devolve o link oficial do PDF (campo "link" do schema de resposta).
+  const link = typeof data.link === 'string' ? data.link.trim() : ''
+  if (!link) {
+    return json(
+      {
+        ok: false,
+        http_status: httpStatus,
+        ...base,
+        error_stage: 'response',
+        error: 'O Santander respondeu sem o campo link do PDF.',
+      },
+      502,
+    )
+  }
+
+  // Validação de segurança do link: somente https + domínio oficial Santander.
+  let parsed = null
+  try {
+    parsed = new URL(link)
+  } catch {
+    parsed = null
+  }
+  const hostOk =
+    parsed &&
+    parsed.protocol === 'https:' &&
+    (parsed.hostname === 'santander.com.br' || parsed.hostname.endsWith(PDF_LINK_ALLOWED_SUFFIX))
+  if (!hostOk) {
+    return json(
+      {
+        ok: false,
+        http_status: httpStatus,
+        ...base,
+        error_stage: 'security',
+        error:
+          'O link do PDF retornado falhou na validação de segurança (domínio oficial Santander/https) e não será repassado.',
+      },
+      502,
+    )
+  }
+
+  return json(
+    {
+      ok: true,
+      http_status: httpStatus,
+      elapsed_ms: elapsedMs,
+      link: link,
+      link_host: parsed.hostname,
+      generated_at: new Date().toISOString(),
+    },
+    200,
+  )
+}
 
 export default {
   async fetch(request, env) {
@@ -158,6 +374,17 @@ export default {
         env.SANTANDER_PROD_CLIENT_ID,
         'production',
       )
+    }
+
+    // --- Rota 5: POST /production/bill-pdf (Etapa 06) — segunda via oficial em PDF ---
+    if (url.pathname === ROUTE_PROD_BILL_PDF) {
+      if (request.method !== 'POST') {
+        return json({ ok: false, error: 'Método não permitido.' }, 405, { Allow: 'POST' })
+      }
+      if (!(await isAuthorized(request, env))) {
+        return json({ ok: false, error: 'Não autorizado.' }, 401, { 'WWW-Authenticate': 'Bearer' })
+      }
+      return handleProdBillPdf(request, env)
     }
 
     return json({ ok: false, error: 'Não encontrado.' }, 404)

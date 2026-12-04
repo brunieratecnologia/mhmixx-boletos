@@ -1,0 +1,400 @@
+// pocketbase/hooks/santander_bill_pdf.pb.js
+// ETAPA 06 (v0.0.18) — Segunda via OFICIAL em PDF.
+// Operação oficial (OpenAPI 3.0.3): POST /bills/{bill_id}/bank_slips, com o
+// bill_id (parâmetro BillIdPDF do YAML) = "<BankNumber>.<BeneficiaryCode>" —
+// ordem INVERTIDA em relação à consulta detalhada (BeneficiaryCode.BankNumber).
+// Corpo: { payerDocumentNumber: <integer/int64, maxLength 15> }.
+//
+// Fluxo: painel → backend Skip (esta rota) → Worker mTLS → Santander → link
+// oficial do PDF (validado no Worker: https + domínio santander.com.br) →
+// devolvido ao painel para visualizar/baixar. O PDF NUNCA é reconstruído aqui.
+//
+// Normalização de CPF/CNPJ: o Santander devolveu CNPJ com 15 dígitos (zero
+// adicional à esquerda, ex.: 004272598000129). Normalizamos para exibição e
+// cruzamento futuro (CPF 11 / CNPJ 14, DV validado), PRESERVANDO o documento
+// original (formato que a API espera no corpo do PDF) para operações bancárias.
+//
+// IMPORTANTE (JSVM do PocketBase): funções/variáveis de topo NÃO são visíveis
+// dentro dos callbacks — toda a lógica vive inline no callback.
+
+/**
+ * POST /backend/v1/santander/bill-pdf
+ * Body: {
+ *   bank_number: string,            // Nosso Número (1 a 13 dígitos)
+ *   beneficiary_code?: string,      // convênio (default: config do ambiente)
+ *   payer_document_number?: string, // documento do pagador (default: da consulta)
+ *   environment?: 'sandbox' | 'production'
+ * }
+ */
+routerAdd('POST', '/backend/v1/santander/bill-pdf', (e) => {
+  const auth = e.auth
+  if (!auth || !auth.id) {
+    throw new ForbiddenError('Acesso restrito a administradores autenticados.')
+  }
+
+  // --- helpers inline (JSVM: nada de topo) ---
+  function sanitizeText(value) {
+    if (value === null || value === undefined) return null
+    let out = String(value)
+      .replace(/<[^>]*>/g, ' ')
+      .replace(/Bearer\s+[\w.~+/-]+=*/gi, 'Bearer [redigido]')
+      .replace(
+        /(access_token|client_secret|token)["']?\s*[:=]\s*["']?[^"'\s,&}]+/gi,
+        '$1=[redigido]',
+      )
+      .replace(/[\u0000-\u001f\u007f]+/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+    return out.length > 300 ? out.slice(0, 300) + '…' : out
+  }
+
+  function sanitizeNumber(value) {
+    const n = Number(value)
+    return Number.isFinite(n) ? n : null
+  }
+
+  /**
+   * Normalização de CPF/CNPJ (ETAPA 06):
+   * - remove máscara e zeros à esquerda excedentes;
+   * - CPF: exatamente 11 dígitos, DV validado (módulo 11);
+   * - CNPJ: exatamente 14 dígitos após remover o zero residual do 15º
+   *   (004272598000129 → 04272598000129), DV validado (módulo 11);
+   * - devolve { kind, normalized, original, valid, reason }.
+   */
+  function normalizeDocument(raw) {
+    var value = String(raw === null || raw === undefined ? '' : raw).replace(/\D/g, '')
+    if (!value)
+      return { kind: null, normalized: null, original: null, valid: false, reason: 'empty' }
+    var original = value
+    // Remove UM zero à esquerda excedente do CNPJ devolvido com 15 posições.
+    if (value.length === 15 && value.charAt(0) === '0') value = value.slice(1)
+
+    function digit(body, weights) {
+      var sum = 0
+      for (var i = 0; i < body.length; i++) sum += Number(body.charAt(i)) * weights[i]
+      var r = sum % 11
+      var d = 11 - r
+      return r < 2 ? 0 : d
+    }
+
+    if (value.length === 11) {
+      var bodyCpf = value.slice(0, 9)
+      var d1 = digit(bodyCpf, [10, 9, 8, 7, 6, 5, 4, 3, 2])
+      var d2 = digit(bodyCpf + String(d1), [11, 10, 9, 8, 7, 6, 5, 4, 3, 2])
+      var ok = value === bodyCpf + String(d1) + String(d2)
+      return {
+        kind: 'CPF',
+        normalized: ok ? value : value,
+        original: original,
+        valid: ok,
+        reason: ok ? null : 'cpf_check_digits',
+      }
+    }
+    if (value.length === 14) {
+      var bodyCnpj = value.slice(0, 12)
+      var w1 = [5, 4, 3, 2, 9, 8, 7, 6, 5, 4, 3, 2]
+      var w2 = [6, 5, 4, 3, 2, 9, 8, 7, 6, 5, 4, 3, 2]
+      var c1 = digit(bodyCnpj, w1)
+      var c2 = digit(bodyCnpj + String(c1), w2)
+      var ok2 = value === bodyCnpj + String(c1) + String(c2)
+      return {
+        kind: 'CNPJ',
+        normalized: value,
+        original: original,
+        valid: ok2,
+        reason: ok2 ? null : 'cnpj_check_digits',
+      }
+    }
+    return { kind: null, normalized: value, original: original, valid: false, reason: 'length' }
+  }
+
+  function normalizeBankNumber(raw) {
+    var value = String(raw === null || raw === undefined ? '' : raw).trim()
+    value = value.split('-')[0]
+    value = value.replace(/\s+/g, '')
+    if (!/^\d{1,13}$/.test(value)) return null
+    return value
+  }
+
+  function writeLog(logCtx) {
+    try {
+      const logsCol = e.app.findCollectionByNameOrId('integration_logs')
+      const log = new Record(logsCol)
+      log.set('service', 'santander')
+      log.set('operation', 'bill_pdf')
+      log.set('environment', logCtx.environment)
+      log.set('status', logCtx.status)
+      log.set('http_status', logCtx.httpStatus)
+      log.set('duration_ms', logCtx.duration)
+      log.set('summary', logCtx.summary)
+      log.set('user_email', logCtx.authEmail)
+      if (logCtx.errorMessage) log.set('error_message', logCtx.errorMessage)
+      log.set('details', JSON.stringify(logCtx.details))
+      e.app.save(log)
+    } catch (_) {}
+  }
+
+  const startTime = Date.now()
+  const data = e.requestInfo().body || {}
+
+  const environment =
+    String(data.environment || 'sandbox') === 'production' ? 'production' : 'sandbox'
+  const envLabel = environment === 'production' ? 'Produção' : 'Sandbox'
+
+  const rawBankNumber = String(data.bank_number || data.bankNumber || '').trim()
+  let beneficiaryCode = String(data.beneficiary_code || data.beneficiaryCode || '').trim()
+  let payerDocument = String(data.payer_document_number || data.payerDocumentNumber || '').trim()
+
+  if (!rawBankNumber) {
+    throw new BadRequestError('Informe o Nosso Número (bankNumber) do boleto para o PDF.')
+  }
+
+  const bankNumber = normalizeBankNumber(rawBankNumber)
+  if (!bankNumber) {
+    throw new BadRequestError(
+      'Nosso Número inválido: use somente dígitos, de 1 a 13 posições (ex.: 0000000024350).',
+    )
+  }
+
+  // Convênio: do pedido ou da config do ambiente (mesmo padrão da consulta).
+  let config = null
+  try {
+    config = e.app.findFirstRecordByFilter(
+      'santander_configs',
+      "environment = '" + environment + "'",
+    )
+  } catch (_) {}
+  if (!beneficiaryCode && config) {
+    beneficiaryCode = (config.getString('beneficiary_code') || '').trim()
+  }
+  const gatewayUrl = config ? (config.getString('gateway_url') || '').trim() : ''
+
+  if (!beneficiaryCode) {
+    throw new BadRequestError('Código do convênio (beneficiaryCode) não informado.')
+  }
+  if (!/^\d{1,9}$/.test(beneficiaryCode)) {
+    throw new BadRequestError('Código do convênio inválido: use somente dígitos (até 9 posições).')
+  }
+  if (!gatewayUrl) {
+    throw new BadRequestError(
+      'URL do gateway (Worker Cloudflare) não configurada no painel Santander (' + envLabel + ').',
+    )
+  }
+
+  // Documento do pagador: do pedido ou da última consulta detalhada persistida.
+  // Preserva o ORIGINAL (formato que a API espera no corpo do PDF — integer).
+  let docNormalized = null
+  if (payerDocument) {
+    docNormalized = normalizeDocument(payerDocument)
+    if (!docNormalized.valid) {
+      throw new BadRequestError(
+        'Documento do pagador inválido: ' +
+          (docNormalized.reason === 'cpf_check_digits'
+            ? 'CPF com dígito verificador incorreto.'
+            : docNormalized.reason === 'cnpj_check_digits'
+              ? 'CNPJ com dígito verificador incorreto.'
+              : 'use CPF com 11 dígitos ou CNPJ com 14 dígitos.'),
+      )
+    }
+  } else {
+    // Consulta detalhada persistiu o pagador? Tenta recuperar (mesmo ambiente).
+    try {
+      const det = e.app.findFirstRecordByFilter(
+        'santander_bill_queries',
+        "environment = '" + environment + "' && bank_number = '" + bankNumber + "'",
+        '-created',
+      )
+      var storedPayer = det.getString('payer_document_number') || ''
+      if (storedPayer) {
+        payerDocument = storedPayer
+        docNormalized = normalizeDocument(storedPayer)
+      }
+    } catch (_) {}
+  }
+
+  const gatewayToken = $os.getenv('SANTANDER_GATEWAY_TOKEN') || ''
+  if (!gatewayToken) {
+    throw new BadRequestError(
+      'Token do gateway não configurado (secret SANTANDER_GATEWAY_TOKEN). Configure no cofre Skip.',
+    )
+  }
+
+  const gatewayBase = gatewayUrl
+    .replace(/\/+$/, '')
+    .replace(/\/(production\/)?(auth\/token|bills|bill-detail|bill-pdf)$/i, '')
+  const gatewayEndpoint = gatewayBase + '/production/bill-pdf'
+
+  let gwRes = null
+  let callError = null
+  try {
+    gwRes = $http.send({
+      url: gatewayEndpoint,
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer ' + gatewayToken,
+        Accept: 'application/json',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        bankNumber: bankNumber,
+        beneficiaryCode: beneficiaryCode,
+        payerDocumentNumber: payerDocument || null,
+      }),
+      timeout: 30,
+    })
+  } catch (err) {
+    callError = err
+  }
+
+  const duration = Date.now() - startTime
+
+  if (callError || !gwRes) {
+    const errorMsg = callError ? String(callError) : 'Nenhuma resposta do gateway (Worker).'
+    writeLog({
+      environment: environment,
+      status: 'error',
+      httpStatus: 502,
+      duration: duration,
+      authEmail: auth.email || 'admin',
+      summary:
+        'Falha de comunicação com o gateway (Worker) na solicitação do PDF (' + envLabel + ')',
+      errorMessage: sanitizeText(errorMsg),
+      details: {
+        bank_number_sent: bankNumber,
+        beneficiary_code: beneficiaryCode,
+        gateway_error_stage: 'transport',
+      },
+    })
+    return e.json(502, {
+      success: false,
+      error_code: 'GATEWAY_ERROR',
+      message: 'Falha ao comunicar com o gateway do PDF (Worker Cloudflare).',
+      technical_details: sanitizeText(errorMsg),
+      environment: environment,
+      duration_ms: duration,
+    })
+  }
+
+  const gwStatus = gwRes.statusCode
+  let gwBody = null
+  try {
+    gwBody = JSON.parse(String(gwRes.raw || ''))
+  } catch (_) {
+    gwBody = null
+  }
+
+  if (!gwBody || gwBody.ok !== true || gwStatus < 200 || gwStatus >= 300) {
+    const errorStage = sanitizeText(gwBody && gwBody.error_stage) || 'unknown'
+    const stageMessages = {
+      token: 'O gateway não obteve Access Token do Santander.',
+      transport: 'Falha de transporte TLS entre o gateway e o Santander.',
+      redirect: 'O gateway bloqueou um redirecionamento do Santander.',
+      http: 'O Santander recusou a solicitação do PDF (erro HTTP).',
+      response: 'Resposta inválida do Santander ao gateway (PDF).',
+      security: 'O link do PDF falhou na validação de segurança e não será repassado.',
+      config: 'Configuração incompleta no gateway (Worker).',
+    }
+    const friendly =
+      (gwBody && sanitizeText(gwBody.error)) ||
+      stageMessages[errorStage] ||
+      'Falha na solicitação do PDF via gateway.'
+
+    writeLog({
+      environment: environment,
+      status: 'error',
+      httpStatus: gwStatus,
+      duration: duration,
+      authEmail: auth.email || 'admin',
+      summary: friendly,
+      errorMessage: gwStatus >= 400 ? 'Gateway HTTP ' + gwStatus : null,
+      details: {
+        bank_number_sent: bankNumber,
+        beneficiary_code: beneficiaryCode,
+        payer_doc_provided: Boolean(payerDocument),
+        gateway_error_stage: errorStage,
+        gateway_http_status: gwStatus,
+      },
+    })
+    return e.json(502, {
+      success: false,
+      error_code: 'GATEWAY_ERROR',
+      message: friendly,
+      environment: environment,
+      gateway: {
+        error_stage: errorStage,
+        http_status: sanitizeNumber(gwBody && gwBody.http_status),
+        upstream_message: sanitizeText(gwBody && gwBody.upstream_message),
+        trace_id: sanitizeText(gwBody && gwBody.trace_id),
+        elapsed_ms: sanitizeNumber(gwBody && gwBody.elapsed_ms),
+      },
+      duration_ms: duration,
+    })
+  }
+
+  // --- Sucesso: link oficial do PDF (validado no Worker) ---
+  const link = sanitizeText(gwBody.link) || ''
+  if (!link || link.indexOf('https://') !== 0) {
+    writeLog({
+      environment: environment,
+      status: 'error',
+      httpStatus: gwStatus,
+      duration: duration,
+      authEmail: auth.email || 'admin',
+      summary: 'Resposta do gateway sem link de PDF válido.',
+      errorMessage: null,
+      details: {
+        bank_number_sent: bankNumber,
+        beneficiary_code: beneficiaryCode,
+        gateway_error_stage: 'response',
+      },
+    })
+    return e.json(502, {
+      success: false,
+      error_code: 'PDF_LINK_INVALID',
+      message: 'O gateway respondeu sem um link de PDF válido (https + domínio Santander).',
+      environment: environment,
+      duration_ms: duration,
+    })
+  }
+
+  writeLog({
+    environment: environment,
+    status: 'success',
+    httpStatus: gwStatus,
+    duration: duration,
+    authEmail: auth.email || 'admin',
+    summary: 'PDF oficial do boleto solicitado com sucesso — ' + envLabel,
+    errorMessage: null,
+    details: {
+      bank_number_sent: bankNumber,
+      beneficiary_code: beneficiaryCode,
+      link_host: sanitizeText(gwBody.link_host) || null,
+      payer_doc_provided: Boolean(payerDocument),
+      payer_doc_kind: docNormalized ? docNormalized.kind : null,
+      payer_doc_valid: docNormalized ? docNormalized.valid : null,
+    },
+  })
+
+  return e.json(200, {
+    success: true,
+    environment: environment,
+    query: {
+      bank_number_sent: bankNumber,
+      beneficiary_code: beneficiaryCode,
+      bill_id_pdf: bankNumber + '.' + beneficiaryCode, // BillIdPDF: BankNumber.BeneficiaryCode
+      payer_document_original: payerDocument || null,
+      payer_document_normalized: docNormalized ? docNormalized.normalized : null,
+      payer_document_kind: docNormalized ? docNormalized.kind : null,
+    },
+    pdf: {
+      link: link,
+      link_host: sanitizeText(gwBody.link_host) || null,
+      generated_at: sanitizeText(gwBody.generated_at) || null,
+    },
+    gateway: {
+      http_status: gwStatus,
+      elapsed_ms: sanitizeNumber(gwBody.elapsed_ms),
+    },
+    duration_ms: duration,
+  })
+})
