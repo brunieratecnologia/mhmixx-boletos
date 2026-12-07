@@ -98,9 +98,9 @@ const billSchema = z.object({
 
 type BillFormValues = z.infer<typeof billSchema>
 
-/** Versão exibida nas telas (v0.0.23 — PDF aceita application/octet-stream com
- * assinatura %PDF- obrigatória; diagnóstico de assinatura e Content-Type). */
-const APP_VERSION = '0.0.23'
+/** Versão exibida nas telas (v0.0.24 — rota somente-leitura GET
+ * /production/workspaces no Worker; painel inalterado). */
+const APP_VERSION = '0.0.24'
 
 /** Valor monetário no formato brasileiro (ex.: 332.55 → "R$ 332,55"). */
 function formatBRL(value: string | number | null | undefined): string {

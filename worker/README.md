@@ -12,6 +12,7 @@ Este Worker é um **gateway** que recebe uma requisição autenticada, faz a aut
 - **bankNumber (v0.0.13, ambos os ambientes):** string de **1 a 13 dígitos** (schema oficial `BankNumber`, pattern `^[0-9]{1,13}$`). Zeros à esquerda e dígito verificador são **preservados** (nunca convertido para inteiro); o separador de apresentação `-` é removido (ex.: `000000002533-0` → `0000000025330`, `0000000024350` → `0000000024350`).
 - **Consulta detalhada (v0.0.13):** `GET /bill-detail` (Sandbox) e `GET /production/bill-detail` (Produção) implementam a operação oficial `GET /bills/{bill_id}?tipoConsulta=bankslip`, com `bill_id = <beneficiaryCode>.<bankNumber>` (parâmetro `BillId` do YAML).
 - **Segunda via em PDF (v0.0.18, ETAPA 06):** `POST /production/bill-pdf` — implementada; detalhes na seção "ETAPA 06" ao final deste README.
+- **Consulta de Workspaces (v0.0.24, somente leitura):** `GET /production/workspaces` — detalhes na seção "v0.0.24" ao final deste README.
 
 > **Regra de ouro:** o arquivo `key.pem` é a **chave privada** do seu certificado. Ele nunca deve ser enviado para o GitHub, colado em chats ou guardado dentro da pasta do projeto.
 
@@ -557,3 +558,45 @@ git checkout <hash> -- worker/src/worker.js
 cd worker
 npx wrangler deploy
 ```
+
+---
+
+## v0.0.24 — Consulta de Workspaces em Produção (SOMENTE LEITURA)
+
+Nova rota no Worker, espelhando a operação oficial `GET /collection_bill_management/v2/workspaces/`:
+
+| Rota | Método | Uso |
+|---|---|---|
+| `/production/workspaces` | GET | **Produção** (destino fixo `https://trust-open.api.santander.com.br/collection_bill_management/v2/workspaces/`) |
+
+### Finalidade (somente leitura)
+
+- **Descobrir** se existe uma Workspace de cobrança Santander vinculada ao convênio `006261558`.
+- A rota é **estritamente somente leitura**: nenhum Workspace é criado, alterado ou excluído — apenas `GET`, sem corpo e sem parâmetros.
+- Reutiliza integralmente o mecanismo homologado: secrets exclusivos de produção (`SANTANDER_PROD_CLIENT_ID` / `SANTANDER_PROD_CLIENT_SECRET`), cache do token (`cachedProdToken` / `pendingProdRequest`), binding mTLS (`MTLS_CERT`) e header `X-Application-Key` com o Client ID de produção.
+- **Autenticação de entrada:** o mesmo Bearer `SANTANDER_GATEWAY_TOKEN` das rotas `/production/*`.
+- **Diagnóstico sanitizado:** só `http_status`, `elapsed_ms`, `content_type` e headers de rastreamento — nunca token, secrets, Client ID/Secret ou URL completa. Nenhum `console.log`.
+- As rotas já homologadas (`/auth/token`, `/bills`, `/bill-detail`, `/production/auth/token`, `/production/bills`, `/production/bill-detail`, `/production/bill-pdf`) **não foram alteradas**.
+
+### Validação (PowerShell) — publicação manual obrigatória
+
+```powershell
+$base = "https://mhmixx-boletos-gateway.<seu-subdominio>.workers.dev"
+$gw   = Read-Host "Cole o SANTANDER_GATEWAY_TOKEN"
+
+# Consulta de Workspaces (somente leitura)
+curl.exe -i "$base/production/workspaces" -H "Authorization: Bearer $gw"
+
+# Sem token -> 401
+curl.exe -i "$base/production/workspaces"
+```
+
+A rota **só existe após publicar o Worker manualmente** (o projeto nunca publica no Cloudflare por conta própria):
+
+```powershell
+git pull
+cd worker
+npx wrangler deploy
+```
+
+Até publicar, `GET /production/workspaces` responde `404` no gateway atual; o restante (rotas homologadas) continua funcionando como antes.

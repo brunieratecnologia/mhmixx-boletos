@@ -4,6 +4,7 @@
  * Ambientes: Sandbox (homologado) e Produção (Etapa 04), com caminhos distintos:
  * - Sandbox:    POST /auth/token            GET /bills            GET /bill-detail
  * - Produção:   POST /production/auth/token GET /production/bills GET /production/bill-detail
+ *               GET /production/workspaces (v0.0.24, somente leitura)
  *
  * Funções:
  * 1. Obter o access token OAuth 2.0 (client_credentials) do Santander,
@@ -39,7 +40,10 @@ const SANTANDER_PROD_BILLS_URL =
   'https://trust-open.api.santander.com.br/collection_bill_management/v2/bills'
 // --- Etapa 06: segunda via OFICIAL em PDF (POST /bills/{bill_id}/bank_slips) ---
 const SANTANDER_PROD_BILL_PDF_URL =
-  'https://trust-open.api.santander.com.br/collection_bill_management/v2/bills/'
+  'https://trust-open.api.santander.com.br/collection_bill_management/v2/bills'
+// --- v0.0.24: consulta SOMENTE-LEITURA de Workspaces de cobrança (Produção) ---
+const SANTANDER_PROD_WORKSPACES_URL =
+  'https://trust-open.api.santander.com.br/collection_bill_management/v2/workspaces/'
 
 const ROUTE_TOKEN = '/auth/token'
 const ROUTE_BILLS = '/bills'
@@ -48,6 +52,7 @@ const ROUTE_PROD_TOKEN = '/production/auth/token'
 const ROUTE_PROD_BILLS = '/production/bills'
 const ROUTE_PROD_BILL_DETAIL = '/production/bill-detail'
 const ROUTE_PROD_BILL_PDF = '/production/bill-pdf'
+const ROUTE_PROD_WORKSPACES = '/production/workspaces'
 
 // Renova o token 60 segundos antes de expirar.
 const REFRESH_MARGIN_MS = 60_000
@@ -685,6 +690,17 @@ export default {
       return handleProdBillPdf(request, env)
     }
 
+    // --- Rota 6 (v0.0.24): GET /production/workspaces — consulta SOMENTE-LEITURA ---
+    if (url.pathname === ROUTE_PROD_WORKSPACES) {
+      if (request.method !== 'GET') {
+        return json({ ok: false, error: 'Método não permitido.' }, 405, { Allow: 'GET' })
+      }
+      if (!(await isAuthorized(request, env))) {
+        return json({ ok: false, error: 'Não autorizado.' }, 401, { 'WWW-Authenticate': 'Bearer' })
+      }
+      return handleProdWorkspaces(env)
+    }
+
     return json({ ok: false, error: 'Não encontrado.' }, 404)
   },
 }
@@ -1314,6 +1330,130 @@ async function handleProdBillConsult(url, env) {
       http_status: httpStatus,
       elapsed_ms: elapsedMs,
       bill: data,
+    },
+    200,
+  )
+}
+
+// ==========================================================================
+// v0.0.24 — Consulta SOMENTE-LEITURA de Workspaces de cobrança (Produção)
+// Consumo oficial: GET /collection_bill_management/v2/workspaces/ em
+// trust-open.api.santander.com.br. Sem corpo, sem parâmetros, sem criação,
+// alteração ou exclusão — descobre apenas se existe Workspace vinculada ao
+// convênio 006261558. Mesma autenticação interna (cachedProdToken), mesmo mTLS
+// (env.MTLS_CERT.fetch), mesmo header X-Application-Key (Client ID de
+// produção). Diagnóstico sanitizado: só status HTTP, duração, Content-Type e
+// headers de rastreamento — nunca token, secrets, Client ID ou URL completa.
+// ==========================================================================
+
+/** Consulta de Workspaces em PRODUÇÃO (leitura apenas; nada é criado/alterado). */
+async function handleProdWorkspaces(env) {
+  const startedAt = Date.now()
+
+  // Garante o Access Token de PRODUÇÃO (mesmo fluxo e cache da /production/auth/token).
+  const tokenOutcome = await getProdTokenStatus(env)
+  if (!tokenOutcome.body || tokenOutcome.body.ok !== true) {
+    return json(
+      { ok: false, error_stage: 'token', ...(tokenOutcome.body || {}) },
+      tokenOutcome.status || 502,
+    )
+  }
+
+  let upstream
+  try {
+    upstream = await env.MTLS_CERT.fetch(SANTANDER_PROD_WORKSPACES_URL, {
+      method: 'GET',
+      headers: {
+        Authorization: 'Bearer ' + cachedProdToken.value,
+        'X-Application-Key': env.SANTANDER_PROD_CLIENT_ID,
+        Accept: 'application/json',
+      },
+      redirect: 'manual',
+    })
+  } catch (err) {
+    return json(
+      {
+        ok: false,
+        environment: 'production',
+        http_status: null,
+        error_stage: 'transport',
+        error: 'Falha de transporte TLS com o Santander de produção (sem resposta HTTP).',
+        transport_message: sanitize(err && err.message, env),
+        elapsed_ms: Date.now() - startedAt,
+      },
+      502,
+    )
+  }
+
+  const elapsedMs = Date.now() - startedAt
+  const httpStatus = upstream.status
+  // Diagnóstico genérico da resposta: apenas tipos, sem dados sensíveis.
+  const base = {
+    environment: 'production',
+    http_status: httpStatus,
+    elapsed_ms: elapsedMs,
+    content_type: sanitize(upstream.headers.get('content-type') || undefined, env),
+    ...extractTraceId(upstream.headers),
+  }
+
+  if (httpStatus >= 300 && httpStatus < 400) {
+    return json(
+      {
+        ok: false,
+        environment: 'production',
+        http_status: null,
+        ...base,
+        error_stage: 'redirect',
+        error: `Redirecionamento HTTP ${httpStatus} bloqueado: o gateway não segue redirecionamentos do Santander.`,
+        location_host: locationHost(upstream.headers.get('location')),
+      },
+      502,
+    )
+  }
+
+  if (!upstream.ok) {
+    const details = await readErrorDetails(upstream, env)
+    return json(
+      {
+        ok: false,
+        environment: 'production',
+        http_status: null,
+        ...base,
+        error_stage: 'http',
+        error: `O Santander de produção recusou a consulta de Workspaces (HTTP ${httpStatus}).`,
+        ...details,
+      },
+      502,
+    )
+  }
+
+  let data
+  try {
+    data = await upstream.json()
+  } catch {
+    return json(
+      {
+        ok: false,
+        environment: 'production',
+        http_status: null,
+        ...base,
+        error_stage: 'response',
+        error: 'Resposta da consulta de Workspaces do Santander não é JSON válido.',
+      },
+      502,
+    )
+  }
+
+  // A resposta do Santander é devolvida íntegra (somente leitura): o backend
+  // Skip é quem sanitiza antes de entregar ao frontend.
+  return json(
+    {
+      ok: true,
+      environment: 'production',
+      error_stage: null,
+      http_status: httpStatus,
+      elapsed_ms: elapsedMs,
+      workspaces: data,
     },
     200,
   )
