@@ -40,7 +40,7 @@ const SANTANDER_PROD_BILLS_URL =
   'https://trust-open.api.santander.com.br/collection_bill_management/v2/bills'
 // --- Etapa 06: segunda via OFICIAL em PDF (POST /bills/{bill_id}/bank_slips) ---
 const SANTANDER_PROD_BILL_PDF_URL =
-  'https://trust-open.api.santander.com.br/collection_bill_management/v2/bills'
+  'https://trust-open.api.santander.com.br/collection_bill_management/v2/bills/'
 // --- v0.0.24: consulta SOMENTE-LEITURA de Workspaces de cobrança (Produção) ---
 const SANTANDER_PROD_WORKSPACES_URL =
   'https://trust-open.api.santander.com.br/collection_bill_management/v2/workspaces/'
