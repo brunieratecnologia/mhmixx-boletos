@@ -14,7 +14,7 @@ Este Worker é um **gateway** que recebe uma requisição autenticada, faz a aut
 - **Segunda via em PDF (v0.0.18, ETAPA 06):** `POST /production/bill-pdf` — implementada; detalhes na seção "ETAPA 06" ao final deste README.
 - **Consulta de Workspaces (v0.0.24, somente leitura):** `GET /production/workspaces` — detalhes na seção "v0.0.24" ao final deste README.
 - **Criação ÚNICA e controlada de Workspace (v0.0.27):** `POST /production/workspaces` — detalhes na seção "v0.0.27" ao final deste README. **Execução manual, uma única vez** (o responsável usa o comando autorizado documentado lá; nada é criado automaticamente).
-- **Consulta COLETIVA de boletos da Workspace (v0.0.28, somente leitura):** `GET /production/workspaces/bank-slips` — detalhes na seção "v0.0.28" ao final deste README.
+- **Consulta COLETIVA de boletos da Workspace (v0.0.28, ampliada na v0.0.30; somente leitura):** `GET /production/workspaces/bank-slips` — detalhes na seção "v0.0.30" ao final deste README.
 
 > **Regra de ouro:** o arquivo `key.pem` é a **chave privada** do seu certificado. Ele nunca deve ser enviado para o GitHub, colado em chats ou guardado dentro da pasta do projeto.
 
@@ -739,3 +739,87 @@ npx wrangler deploy
 ```
 
 Até publicar, `GET /production/workspaces/bank-slips` responde `404` no gateway atual; o restante (rotas homologadas) continua funcionando como antes. **Nenhuma rota homologada foi alterada**, nenhum secret/certificado foi modificado, nada foi executado automaticamente.
+
+---
+
+## v0.0.30 — Consulta COLETIVA: parâmetros opcionais e diagnóstico completo de validação (SOMENTE LEITURA)
+
+Evolução da rota `GET /production/workspaces/bank-slips` (v0.0.28), após a consulta real ter devolvido HTTP 400 (`upstream_message "Validation error"`) em TODOS os testes com o parâmetro `dueDateInitial` informado. A v0.0.30 permite descobrir **exatamente qual parâmetro** o Santander rejeita.
+
+### O que mudou
+
+1. **Todos os parâmetros além de `status` passam a ser OPCIONAIS** e são validados **somente quando informados**; o que não for informado **não é enviado** ao Santander (a query string só contém o que chegou). Consultas só com `status` (ATIVO ou LIQUIDADO, sem datas) continuam aceitas — e qualquer violação de parâmetro responde **400 do próprio gateway, sem chamar o Santander**.
+2. **Novos parâmetros oficiais aceitos:** `paymentDateInitial`, `paymentDateFinal` (data de pagamento, `YYYY-MM-DD` estrito), `bankNumber` (1–13 dígitos, Nosso Número) e `clientNumber` (Seu Número, string). `dueDateInitial`/`dueDateFinal` deixam de ser obrigatórios. `_limit` (1–50) e `_offset` (≥ 0) continuam opcionais.
+3. **Diagnóstico enriquecido no HTTP 400 do Santander:** o campo `readErrorDetails` agora devolve, além de `oauth_error`/`upstream_message`, os campos novos:
+   - `validation_messages` — lista plana com **TODAS** as mensagens de validação do corpo (chaves `message`, `detail`, `description`, `error_message`, `field`, `field_name`, `property`, `reason`, em qualquer aninhamento — não só a primeira);
+   - `validation_details` — a **estrutura completa** que o Santander devolver (erros aninhados, `details`, códigos, campos), após **sanitização recursiva** (`sanitizeStructure`): segredos/tokens redigidos, documentos pessoais (CPF/CNPJ) mascarados, tags HTML e caracteres de controle removidos, profundidade e quantidade limitadas.
+   - O HTTP original (`http_status`) e o `trace_id` continuam presentes, como antes. O corpo bruto **nunca** é devolvido.
+4. **Nada mais muda:** Workspace ID fixo no código, Bearer `SANTANDER_GATEWAY_TOKEN`, mTLS (`MTLS_CERT`), cache de token por ambiente, timeout único de 30 s sem retentativa, `X-Application-Key` — todos preservados. **Nenhuma rota homologada foi alterada.**
+
+### Tabela de parâmetros (v0.0.30)
+
+| Parâmetro | Obrigatório | Valores aceitos | Inválido → HTTP 400 (gateway, sem chamar o Santander) |
+|---|---|---|---|
+| `status` | **Sim** | `ATIVO` ou `LIQUIDADO` (case-insensitive; repassado sem substituição) | vazio ou fora dessa lista |
+| `dueDateInitial` / `dueDateFinal` | Não | `YYYY-MM-DD` estrito (data real) | formato inválido; final < inicial (quando ambos) |
+| `paymentDateInitial` / `paymentDateFinal` | Não | `YYYY-MM-DD` estrito (data real) | formato inválido; final < inicial (quando ambos) |
+| `bankNumber` | Não | 1 a 13 dígitos (Nosso Número completo) | vazio após trim, não dígito, > 13 dígitos |
+| `clientNumber` | Não | string até 50 caracteres (Seu Número) | > 50 caracteres |
+| `_limit` | Não | inteiro 1–50 | 0, negativo, não inteiro ou > 50 |
+| `_offset` | Não | inteiro ≥ 0 | negativo ou não inteiro |
+
+### Homologação (PowerShell) — cada combinação de filtros
+
+```powershell
+$base = "https://mhmixx-boletos-gateway.<seu-subdominio>.workers.dev"
+$gw   = Read-Host "Cole o SANTANDER_GATEWAY_TOKEN"
+$slips = "$base/production/workspaces/bank-slips"
+
+# (a) SÓ status ATIVO — sem datas (antes obrigatórias; agora opcionais)
+curl.exe -s "$slips?status=ATIVO" -H "Authorization: Bearer $gw"
+
+# (b) SÓ status LIQUIDADO — sem datas
+curl.exe -s "$slips?status=LIQUIDADO" -H "Authorization: Bearer $gw"
+
+# (c) status + vencimento (dueDateInitial/dueDateFinal)
+curl.exe -s "$slips?status=ATIVO&dueDateInitial=2026-11-28&dueDateFinal=2026-12-06" -H "Authorization: Bearer $gw"
+curl.exe -s "$slips?status=LIQUIDADO&dueDateInitial=2026-11-28&dueDateFinal=2026-12-06" -H "Authorization: Bearer $gw"
+
+# (d) status + data de PAGAMENTO (paymentDateInitial/paymentDateFinal) — novo em v0.0.30
+curl.exe -s "$slips?status=LIQUIDADO&paymentDateInitial=2026-11-28&paymentDateFinal=2026-12-06" -H "Authorization: Bearer $gw"
+
+# (e) status + bankNumber (Nosso Número completo, com zeros à esquerda) — novo em v0.0.30
+curl.exe -s "$slips?status=ATIVO&bankNumber=0000000024350" -H "Authorization: Bearer $gw"
+
+# (f) status + clientNumber (Seu Número) — novo em v0.0.30
+curl.exe -s "$slips?status=ATIVO&clientNumber=SEU_NUMERO_INTERNO" -H "Authorization: Bearer $gw"
+
+# (f2) paginação: _limit e _offset
+curl.exe -s "$slips?status=ATIVO&_limit=10&_offset=0" -H "Authorization: Bearer $gw"
+curl.exe -s "$slips?status=LIQUIDADO&_limit=50&_offset=50" -H "Authorization: Bearer $gw"
+
+# (g1) SEM token -> 401 (a rota não chama o Santander)
+curl.exe -i "$slips?status=ATIVO"
+
+# (g2) parâmetro inválido -> 400 do PRÓPRIO gateway (sem chamar o Santander):
+#      status fora da lista
+curl.exe -i "$slips?status=BAIXADO" -H "Authorization: Bearer $gw"
+#      dueDateFinal anterior a dueDateInitial
+curl.exe -i "$slips?status=ATIVO&dueDateInitial=2026-12-06&dueDateFinal=2026-11-28" -H "Authorization: Bearer $gw"
+#      _limit fora de 1..50
+curl.exe -i "$slips?status=ATIVO&_limit=51" -H "Authorization: Bearer $gw"
+#      bankNumber não dígito
+curl.exe -i "$slips?status=ATIVO&bankNumber=24350X" -H "Authorization: Bearer $gw"
+```
+
+> **Leitura do resultado em HTTP 502 (`error_stage: "http"`):** agora o diagnóstico traz `validation_messages` (todas as mensagens) e `validation_details` (estrutura completa sanitizada) — use-os para identificar **qual parâmetro** o Santander rejeitou na consulta coletiva, citando o `trace_id` ao suporte se necessário. Em HTTP 400 do próprio gateway (`error_stage: "validation"`), a violação foi detectada no Worker e o Santander **não foi chamado**.
+
+### Publicação (manual, obrigatória)
+
+```powershell
+git pull
+cd worker
+npx wrangler deploy
+```
+
+Até publicar, `GET /production/workspaces/bank-slips` continua com o comportamento da v0.0.28 no gateway atual; o restante (rotas homologadas) funciona como antes. **Nenhuma rota homologada foi alterada**, nenhum secret/certificado foi modificado, nada foi executado automaticamente.

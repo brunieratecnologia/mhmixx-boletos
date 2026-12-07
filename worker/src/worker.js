@@ -7,6 +7,9 @@
  *               GET /production/workspaces (v0.0.24, somente leitura)
  *               POST /production/workspaces (v0.0.27, criação ÚNICA e controlada)
  *               GET /production/workspaces/bank-slips (v0.0.28, consulta coletiva)
+ *               (v0.0.30: parâmetros opcionais dueDate*/paymentDate*/bankNumber/
+ *               clientNumber/_limit/_offset — só os informados são enviados;
+ *               diagnóstico 400 com TODAS as validações, sanitização recursiva)
  *               (v0.0.28 re-verificada: QA completo sobre o estado commitado)
  *
  * Funções:
@@ -1821,26 +1824,30 @@ async function createWorkspaceOnce(env, startedAt) {
 }
 
 // ==========================================================================
-// v0.0.28 — Consulta COLETIVA de boletos da Workspace (Produção, só leitura)
+// v0.0.28 → v0.0.30 — Consulta COLETIVA de boletos da Workspace (Produção, só leitura)
 // Operação oficial (Santander_API_Cobranca_OpenAPI.txt):
 //   GET /collection_bill_management/v2/workspaces/{workspaceId}/bank_slips
-// Parâmetros oficiais aceitos (query string):
-//   - status          : ATIVO | LIQUIDADO (homologação; a documentação Santander
-//                       informa que a consulta coletiva inicialmente está
-//                       disponível APENAS para LIQUIDADO — o teste experimental
-//                       de ATIVO em Produção é exatamente o objetivo da rota.
-//                       ATIVO NUNCA é substituído por LIQUIDADO).
-//   - dueDateInitial  : YYYY-MM-DD (vencimento inicial)
-//   - dueDateFinal    : YYYY-MM-DD (vencimento final)
-//   - _limit          : 1..50 (inteiro)
-//   - _offset         : >= 0 (inteiro)
+// Parâmetros oficiais aceitos (query string) — v0.0.30, TODOS OPCIONAIS exceto
+// status. Cada parâmetro é validado SOMENTE quando informado; o que não foi
+// informado NÃO é enviado ao Santander (a query string só contém o que chegou):
+//   - status              : ATIVO | LIQUIDADO (case-insensitive na entrada;
+//                           repassado SEM substituição — ATIVO nunca vira LIQUIDADO;
+//                           OBRIGATÓRIO)
+//   - dueDateInitial      : YYYY-MM-DD estrito (vencimento inicial)
+//   - dueDateFinal        : YYYY-MM-DD estrito (vencimento final; ≥ inicial)
+//   - paymentDateInitial  : YYYY-MM-DD estrito (pagamento inicial)
+//   - paymentDateFinal    : YYYY-MM-DD estrito (pagamento final; ≥ inicial)
+//   - bankNumber          : string (Nosso Número — 1 a 13 dígitos oficiais)
+//   - clientNumber        : string (Seu Número)
+//   - _limit              : inteiro 1..50
+//   - _offset             : inteiro >= 0
 // Workspace ID FIXO no código (nenhum parâmetro de workspace é aceito). Mesma
 // autenticação interna homologada: cachedProdToken/pendingProdRequest, binding
 // mTLS (env.MTLS_CERT.fetch), secrets SANTANDER_PROD_CLIENT_ID/
 // SANTANDER_PROD_CLIENT_SECRET e headers Authorization Bearer +
 // X-Application-Key. Timeout ÚNICO (AbortSignal.timeout), sem retentativa
-// automática. Diagnóstico sanitizado (sanitize): nunca URL completa, tokens,
-// credenciais ou dados pessoais. Paginação e dados do Santander preservados.
+// automática. Diagnóstico sanitizado: nunca URL completa, tokens, credenciais
+// ou dados pessoais. Paginação e dados do Santander preservados.
 // ==========================================================================
 
 // Timeout ÚNICO da chamada GET ao Santander (uma tentativa, sem retentativa).
@@ -1848,60 +1855,107 @@ const WORKSPACE_BANK_SLIPS_TIMEOUT_MS = 30_000
 // _limit oficial: entre 1 e 50; _offset não negativo.
 const BANK_SLIPS_LIMIT_MIN = 1
 const BANK_SLIPS_LIMIT_MAX = 50
-// Datas oficiais no formato ISO YYYY-MM-DD (validação estrita: mês 01-12 e dia
-// 01-31; a consistência da data em si é responsabilidade do Santander).
+// Datas oficiais no formato ISO YYYY-MM-DD ESTRITO (mês 01-12 e dia 01-31,
+// validado como data real — ex.: 2026-02-30 é rejeitado).
 const BANK_SLIPS_DATE_PATTERN = /^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$/
-// Status de homologação (case-insensitive na entrada; enviado em maiúsculas).
-const BANK_SLIPS_STATUS_ALLOWED = ['ATIVO', 'LIQUIDADO']
+// bankNumber oficial: 1 a 13 dígitos (schema BankNumber).
+const BANK_SLIPS_BANK_NUMBER_PATTERN = /^\d{1,13}$/
 
-/** Valida e normaliza os parâmetros oficiais da consulta coletiva. */
+/** Data YYYY-MM-DD estrita: além do formato, valida mês/dia reais (calendar). */
+function isValidBankSlipsDate(value) {
+  if (!BANK_SLIPS_DATE_PATTERN.test(value)) return false
+  const [y, m, d] = value.split('-').map(Number)
+  const dt = new Date(Date.UTC(y, m - 1, d))
+  return dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1 && dt.getUTCDate() === d
+}
+
+/** Valida e normaliza os parâmetros oficiais da consulta coletiva.
+ * v0.0.30: cada parâmetro é validado SOMENTE quando informado; os opcionais
+ * voltam como null quando ausentes e não entram na query do Santander. */
 function parseBankSlipsParams(url) {
   const raw = (name) => (url.searchParams.get(name) || '').trim()
-  const status = raw('status').toUpperCase()
-  const dueDateInitial = raw('dueDateInitial')
-  const dueDateFinal = raw('dueDateFinal')
-  const limitRaw = raw('_limit')
-  const offsetRaw = raw('_offset')
+  const presence = (name) => url.searchParams.has(name) || raw(name) !== ''
 
+  const statusRaw = raw('status')
+  if (presence('status') && statusRaw === '') {
+    return { error: "Parâmetro status vazio: informe 'ATIVO' ou 'LIQUIDADO'." }
+  }
+  // OBRIGATÓRIO, case-insensitive, repassado em maiúsculas sem substituição de valor.
+  const status = statusRaw.toUpperCase()
   if (!BANK_SLIPS_STATUS_ALLOWED.includes(status)) {
     return {
       error:
         "Parâmetro status inválido: informe 'ATIVO' ou 'LIQUIDADO' (a consulta coletiva oficialmente cobre LIQUIDADO; ATIVO é o teste experimental desta homologação).",
     }
   }
-  if (!BANK_SLIPS_DATE_PATTERN.test(dueDateInitial)) {
-    return {
-      error:
-        'Parâmetro dueDateInitial inválido: informe a data no formato YYYY-MM-DD (ex.: 2026-11-28).',
+
+  // Datas: validadas só quando informadas; coerência final ≥ inicial por tipo.
+  const dates = {}
+  for (const kind of ['dueDate', 'paymentDate']) {
+    const initial = raw(kind + 'Initial')
+    const final = raw(kind + 'Final')
+    if (presence(kind + 'Initial') && initial !== '') {
+      if (!isValidBankSlipsDate(initial)) {
+        return {
+          error: `Parâmetro ${kind}Initial inválido: informe a data no formato YYYY-MM-DD (ex.: 2026-11-28).`,
+        }
+      }
+      dates[kind + 'Initial'] = initial
     }
-  }
-  if (!BANK_SLIPS_DATE_PATTERN.test(dueDateFinal)) {
-    return {
-      error:
-        'Parâmetro dueDateFinal inválido: informe a data no formato YYYY-MM-DD (ex.: 2026-12-06).',
+    if (presence(kind + 'Final') && final !== '') {
+      if (!isValidBankSlipsDate(final)) {
+        return {
+          error: `Parâmetro ${kind}Final inválido: informe a data no formato YYYY-MM-DD (ex.: 2026-12-06).`,
+        }
+      }
+      if (dates[kind + 'Initial'] && final < dates[kind + 'Initial']) {
+        return {
+          error: `Parâmetros de data inconsistentes: ${kind}Final deve ser maior ou igual a ${kind}Initial.`,
+        }
+      }
+      dates[kind + 'Final'] = final
     }
-  }
-  if (dueDateFinal < dueDateInitial) {
-    return {
-      error:
-        'Parâmetros de data inconsistentes: dueDateFinal deve ser maior ou igual a dueDateInitial.',
-    }
-  }
-  const limit = Number(limitRaw)
-  if (
-    !/^\d+$/.test(limitRaw) ||
-    !Number.isInteger(limit) ||
-    limit < BANK_SLIPS_LIMIT_MIN ||
-    limit > BANK_SLIPS_LIMIT_MAX
-  ) {
-    return { error: 'Parâmetro _limit inválido: informe um inteiro entre 1 e 50.' }
-  }
-  const offset = Number(offsetRaw)
-  if (!/^\d+$/.test(offsetRaw) || !Number.isInteger(offset) || offset < 0) {
-    return { error: 'Parâmetro _offset inválido: informe um inteiro maior ou igual a 0.' }
   }
 
-  return { status, dueDateInitial, dueDateFinal, limit, offset }
+  // bankNumber e clientNumber: strings opcionais, validadas só quando informadas.
+  const bankNumber = raw('bankNumber')
+  if (bankNumber !== '' && !BANK_SLIPS_BANK_NUMBER_PATTERN.test(bankNumber)) {
+    return {
+      error:
+        'Parâmetro bankNumber inválido: informe de 1 a 13 dígitos (o Nosso Número completo, com zeros à esquerda — ex.: 0000000024350).',
+    }
+  }
+  const clientNumber = raw('clientNumber')
+  if (clientNumber.length > 50) {
+    return {
+      error: 'Parâmetro clientNumber inválido: máximo de 50 caracteres (Seu Número).',
+    }
+  }
+
+  // Paginação: validada só quando informada.
+  let limit = null
+  const limitRaw = raw('_limit')
+  if (limitRaw !== '') {
+    limit = Number(limitRaw)
+    if (
+      !/^\d+$/.test(limitRaw) ||
+      !Number.isInteger(limit) ||
+      limit < BANK_SLIPS_LIMIT_MIN ||
+      limit > BANK_SLIPS_LIMIT_MAX
+    ) {
+      return { error: 'Parâmetro _limit inválido: informe um inteiro entre 1 e 50.' }
+    }
+  }
+  let offset = null
+  const offsetRaw = raw('_offset')
+  if (offsetRaw !== '') {
+    offset = Number(offsetRaw)
+    if (!/^\d+$/.test(offsetRaw) || !Number.isInteger(offset) || offset < 0) {
+      return { error: 'Parâmetro _offset inválido: informe um inteiro maior ou igual a 0.' }
+    }
+  }
+
+  return { status, ...dates, bankNumber: bankNumber || null, clientNumber: clientNumber || null, limit, offset }
 }
 
 /** Consulta coletiva de boletos da Workspace em PRODUÇÃO (leitura apenas). */
@@ -1931,20 +1985,23 @@ async function handleProdWorkspaceBankSlips(url, env) {
     )
   }
 
-  // Query string oficial — somente os parâmetros validados; o Workspace ID é
+  // Query string oficial — v0.0.30: só o que foi EFETIVAMENTE informado é
+  // enviado ao Santander (nenhum parâmetro vazio/omitido); o Workspace ID é
   // FIXO no código (nada do chamador entra no destino).
+  const queryEntries = [['status', params.status]]
+  for (const key of ['dueDateInitial', 'dueDateFinal', 'paymentDateInitial', 'paymentDateFinal']) {
+    if (params[key]) queryEntries.push([key, params[key]])
+  }
+  if (params.bankNumber) queryEntries.push(['bankNumber', params.bankNumber])
+  if (params.clientNumber) queryEntries.push(['clientNumber', params.clientNumber])
+  if (params.limit !== null && params.limit !== undefined)
+    queryEntries.push(['_limit', String(params.limit)])
+  if (params.offset !== null && params.offset !== undefined)
+    queryEntries.push(['_offset', String(params.offset)])
   const target =
     SANTANDER_PROD_WORKSPACE_BANK_SLIPS_URL +
-    '?status=' +
-    encodeURIComponent(params.status) +
-    '&dueDateInitial=' +
-    encodeURIComponent(params.dueDateInitial) +
-    '&dueDateFinal=' +
-    encodeURIComponent(params.dueDateFinal) +
-    '&_limit=' +
-    encodeURIComponent(String(params.limit)) +
-    '&_offset=' +
-    encodeURIComponent(String(params.offset))
+    '?' +
+    queryEntries.map(([k, v]) => k + '=' + encodeURIComponent(v)).join('&')
 
   let upstream
   try {
@@ -2042,8 +2099,12 @@ async function handleProdWorkspaceBankSlips(url, env) {
       workspace_id: WORKSPACE_ID,
       query: {
         status: params.status,
-        dueDateInitial: params.dueDateInitial,
-        dueDateFinal: params.dueDateFinal,
+        dueDateInitial: params.dueDateInitial || null,
+        dueDateFinal: params.dueDateFinal || null,
+        paymentDateInitial: params.paymentDateInitial || null,
+        paymentDateFinal: params.paymentDateFinal || null,
+        bankNumber: params.bankNumber,
+        clientNumber: params.clientNumber,
         _limit: params.limit,
         _offset: params.offset,
       },
@@ -2211,9 +2272,73 @@ async function handleBillDetail(url, env, baseBillUrl, applicationKey, environme
   )
 }
 
+/** v0.0.30 — Sanitização RECURSIVA de estruturas de erro do Santander: percorre
+ * objetos/arrays em qualquer profundidade, sanitiza cada string (segredos,
+ * tokens, tags HTML, caracteres de controle) e trunca. Documentos pessoais
+ * (CPF/CNPJ) e campos sensíveis são removidos/mascarados. */
+const SENSITIVE_KEY_PATTERN =
+  /(token|secret|password|authorization|credential|apikey|api_key|client_id|signature|bearer|access_token)/i
+const SENSITIVE_VALUE_PATTERN =
+  /\b\d{3}\.?\d{3}\.?\d{3}-?\d{2}\b|\b\d{2}\.?\d{3}\.?\d{3}\/?\d{4}-?\d{2}\b/g
+
+function sanitizeStructure(value, env, depth = 0) {
+  if (value === null || value === undefined) return null
+  if (typeof value === 'string') {
+    const cleaned = (sanitize(value, env) || '').replace(SENSITIVE_VALUE_PATTERN, '[doc]')
+    return cleaned === '' ? null : cleaned
+  }
+  if (typeof value === 'number' || typeof value === 'boolean') return value
+  if (depth > 8) return '[truncado]'
+  if (Array.isArray(value)) {
+    return value.slice(0, 20).map((item) => sanitizeStructure(item, env, depth + 1))
+  }
+  if (typeof value === 'object') {
+    const out = {}
+    for (const [key, item] of Object.entries(value)) {
+      if (SENSITIVE_KEY_PATTERN.test(key)) {
+        out[key] = '[redigido]'
+      } else {
+        out[key] = sanitizeStructure(item, env, depth + 1)
+      }
+    }
+    return out
+  }
+  return null
+}
+
+/** Coleta TODAS as mensagens de erro de validação do corpo do Santander, em
+ * qualquer aninhamento: chaves message/detail/description/error_message/
+ * field/field_name/property/reason — não só a primeira. */
+function collectValidationMessages(value, out, depth = 0) {
+  if (out.length >= 20 || value === null || typeof value !== 'object' || depth > 8) return
+  if (Array.isArray(value)) {
+    for (const item of value) collectValidationMessages(item, out, depth + 1)
+    return
+  }
+  for (const [key, item] of Object.entries(value)) {
+    if (out.length >= 20) return
+    if (
+      /^(message|detail|description|error_message|errormessage|field|field_name|fieldname|property|reason)$/i.test(
+        key,
+      ) &&
+      typeof item === 'string' &&
+      item.trim() !== ''
+    ) {
+      out.push(item.trim())
+      continue
+    }
+    collectValidationMessages(item, out, depth + 1)
+  }
+}
+
 /** Lê o corpo de um erro HTTP do Santander e extrai só campos de diagnóstico:
  * código OAuth (error), descrição OAuth (error_description) e uma mensagem curta.
  * O corpo bruto nunca é devolvido.
+ * v0.0.30 — além disso, devolve "validation_details": a ESTRUTURA COMPLETA de
+ * erros que o Santander devolver (erros aninhados, "details", códigos, campos),
+ * com TODAS as mensagens — não só a primeira — após sanitização recursiva
+ * (sanitizeStructure: segredos, tokens, documentos pessoais e campos sensíveis
+ * removidos/mascarados), e "validation_messages": a lista plana de mensagens.
  */
 async function readErrorDetails(upstream, env) {
   let text = ''
@@ -2235,6 +2360,8 @@ async function readErrorDetails(upstream, env) {
   }
 
   if (parsed && typeof parsed === 'object') {
+    const messages = []
+    collectValidationMessages(parsed, messages)
     return {
       oauth_error: sanitize(parsed.error, env),
       oauth_error_description: sanitize(parsed.error_description, env),
@@ -2243,11 +2370,13 @@ async function readErrorDetails(upstream, env) {
           parsed.error_description,
           parsed.message,
           parsed.detail,
-          parsed.errors?.[0]?.message,
+          messages[0],
           parsed._message,
         ),
         env,
       ),
+      validation_messages: messages.length > 0 ? messages.map((m) => sanitize(m, env)) : null,
+      validation_details: sanitizeStructure(parsed, env),
     }
   }
 

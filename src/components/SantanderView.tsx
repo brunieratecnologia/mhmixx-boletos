@@ -98,9 +98,11 @@ const billSchema = z.object({
 
 type BillFormValues = z.infer<typeof billSchema>
 
-/** Versão exibida nas telas (v0.0.28 — rota GET /production/workspaces/bank-slips
- * no Worker, consulta coletiva somente leitura; painel inalterado além do badge). */
-const APP_VERSION = '0.0.28'
+/** Versão exibida nas telas (v0.0.30 — consulta coletiva GET
+ * /production/workspaces/bank-slips: parâmetros opcionais (dueDate*/paymentDate*/
+ * bankNumber/clientNumber/_limit/_offset), query só com os informados e
+ * diagnóstico 400 do Santander com TODAS as validações, sanitizado recursivamente). */
+const APP_VERSION = '0.0.30'
 
 /** Valor monetário no formato brasileiro (ex.: 332.55 → "R$ 332,55"). */
 function formatBRL(value: string | number | null | undefined): string {

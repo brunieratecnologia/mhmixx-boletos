@@ -370,29 +370,174 @@ test('v0.0.21: bloqueio pela allowlist reporta hostname, estágio e redirects �
 })
 
 test('v0.0.20: diagnóstico sanitizado nunca inclui URL, SAS ou token', () => {
-  // Espelho do sanitizeDiag do hook santander_bill_pdf.pb.js: somente campos
-  // numéricos/booleanos/nome-de-parâmetro; nenhum campo carrega a URL ou valor.
-  const rawDiag = {
-    link_http_status: 200,
-    link_content_type: 'application/json',
-    link_has_query: true,
-    link_has_authorization_params: true,
-    link_query_param_names: ['sig', 'se', 'sp', 'sv'],
-    download_http_status: 403,
-    download_content_type: 'application/xml',
-    download_bytes: 523,
-    download_final_host: 'mhmixx.blob.core.windows.net',
-    download_followed_redirect: false,
-    storage_error_code: 'PublicAccessNotPermitted',
-    elapsed_ms: 210,
+    // Espelho do sanitizeDiag do hook santander_bill_pdf.pb.js: somente campos
+    // numéricos/booleanos/nome-de-parâmetro; nenhum campo carrega a URL ou valor.
+    const rawDiag = {
+      link_http_status: 200,
+      link_content_type: 'application/json',
+      link_has_query: true,
+      link_has_authorization_params: true,
+      link_query_param_names: ['sig', 'se', 'sp', 'sv'],
+      download_http_status: 403,
+      download_content_type: 'application/xml',
+      download_bytes: 523,
+      download_final_host: 'mhmixx.blob.core.windows.net',
+      download_followed_redirect: false,
+      storage_error_code: 'PublicAccessNotPermitted',
+      elapsed_ms: 210,
+    }
+    const allowedKeys = new Set(Object.keys(rawDiag))
+    // Campos PROIBIDOS no diagnóstico: qualquer coisa que carregue valor de SAS/token/URL.
+    const forbidden = ['url', 'link', 'location', 'sig', 'se', 'sp', 'sv', 'token', 'authorization', 'signature']
+    for (const key of allowedKeys) {
+      assert.equal(forbidden.includes(key.toLowerCase()), false, 'campo proibido no diagnóstico: ' + key)
+    }
+    // Nomes de parâmetros são aceitos (presença), nunca valores.
+    assert.deepEqual(rawDiag.link_query_param_names, ['sig', 'se', 'sp', 'sv'])
+    assert.equal(rawDiag.storage_error_code, 'PublicAccessNotPermitted')
+})
+
+// ---------------------------------------------------------------------------
+// v0.0.30 — Espelhos inline do worker.js (handleProdWorkspaceBankSlips):
+// validação opcional por parâmetro (só status é obrigatório), query string só
+// com o que foi efetivamente informado, e diagnóstico de validação do Santander
+// com TODAS as mensagens (não só a primeira) após sanitização recursiva.
+// ---------------------------------------------------------------------------
+
+/** Espelho de isValidBankSlipsDate (worker/src/worker.js, v0.0.30). */
+const BANK_SLIPS_DATE_PATTERN_MIRROR = /^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$/
+function isValidBankSlipsDate(value) {
+  if (!BANK_SLIPS_DATE_PATTERN_MIRROR.test(value)) return false
+  const [y, m, d] = value.split('-').map(Number)
+  const dt = new Date(Date.UTC(y, m - 1, d))
+  return dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1 && dt.getUTCDate() === d
+}
+
+/** Espelho de SENSITIVE_VALUE_PATTERN + sanitizeStructure (worker.js, v0.0.30). */
+const SENSITIVE_VALUE_PATTERN_MIRROR =
+  /\b\d{3}\.?\d{3}\.?\d{3}-?\d{2}\b|\b\d{2}\.?\d{3}\.?\d{3}\/?\d{4}-?\d{2}\b/g
+function maskSensitive(value) {
+  return String(value).replace(SENSITIVE_VALUE_PATTERN_MIRROR, '[doc]')
+}
+
+/** Espelho de collectValidationMessages (worker.js, v0.0.30). */
+function collectValidationMessagesMirror(value, out = [], depth = 0) {
+  if (out.length >= 20 || value === null || typeof value !== 'object' || depth > 8) return out
+  if (Array.isArray(value)) {
+    for (const item of value) collectValidationMessagesMirror(item, out, depth + 1)
+    return out
   }
-  const allowedKeys = new Set(Object.keys(rawDiag))
-  // Campos PROIBIDOS no diagnóstico: qualquer coisa que carregue valor de SAS/token/URL.
-  const forbidden = ['url', 'link', 'location', 'sig', 'se', 'sp', 'sv', 'token', 'authorization', 'signature']
-  for (const key of allowedKeys) {
-    assert.equal(forbidden.includes(key.toLowerCase()), false, 'campo proibido no diagnóstico: ' + key)
+  for (const [key, item] of Object.entries(value)) {
+    if (out.length >= 20) return out
+    if (
+      /^(message|detail|description|error_message|errormessage|field|field_name|fieldname|property|reason)$/i.test(key) &&
+      typeof item === 'string' &&
+      item.trim() !== ''
+    ) {
+      out.push(item.trim())
+      continue
+    }
+    collectValidationMessagesMirror(item, out, depth + 1)
   }
-  // Nomes de parâmetros são aceitos (presença), nunca valores.
-  assert.deepEqual(rawDiag.link_query_param_names, ['sig', 'se', 'sp', 'sv'])
-  assert.equal(rawDiag.storage_error_code, 'PublicAccessNotPermitted')
+  return out
+}
+
+test('v0.0.30: data YYYY-MM-DD estrita aceita datas reais e rejeita inválidas', () => {
+  assert.equal(isValidBankSlipsDate('2026-11-28'), true)
+  assert.equal(isValidBankSlipsDate('2024-02-29'), true) // bissexto
+  assert.equal(isValidBankSlipsDate('2026-02-30'), false) // dia inexistente
+  assert.equal(isValidBankSlipsDate('2026-13-01'), false)
+  assert.equal(isValidBankSlipsDate('2026-00-10'), false)
+  assert.equal(isValidBankSlipsDate('26-11-28'), false)
+  assert.equal(isValidBankSlipsDate('2026-11-28T00:00:00'), false)
+  assert.equal(isValidBankSlipsDate(''), false)
+})
+
+test('v0.0.30: coleta TODAS as mensagens de validação (não só a primeira)', () => {
+  const body = {
+    message: 'Validation error',
+    details: [
+      { field: 'dueDateInitial', message: 'must match pattern ^\\d{4}-\\d{2}-\\d{2}$' },
+      { field: 'status', detail: 'must be ATIVO or LIQUIDADO' },
+    ],
+    errors: [
+      {
+        code: 'INVALID_PARAM',
+        property: '_limit',
+        description: 'limit must be <= 50',
+        nested: { reason: 'out_of_range' },
+      },
+    ],
+  }
+  const messages = collectValidationMessagesMirror(body)
+  assert.equal(messages.length, 5)
+  assert.deepEqual(messages, [
+    'Validation error',
+    'must match pattern ^\\d{4}-\\d{2}-\\d{2}$',
+    'must be ATIVO or LIQUIDADO',
+    'limit must be <= 50',
+    'out_of_range',
+  ])
+})
+
+test('v0.0.30: sanitizeStructure mascara CPF/CNPJ e nunca devolve o documento puro', () => {
+  const raw = 'Falha no titulo do sacador 111.444.777-35 (doc 04.272.598/0001-29)'
+  const masked = maskSensitive(raw)
+  assert.equal(masked.includes('111.444.777-35'), false)
+  assert.equal(masked.includes('04.272.598/0001-29'), false)
+  assert.equal(masked.includes('[doc]'), true)
+  // Formatos sem pontuação também são mascarados.
+  assert.equal(maskSensitive('doc 11144477735').includes('11144477735'), false)
+  assert.equal(maskSensitive('doc 04272598000129').includes('04272598000129'), false)
+})
+
+/** Espelho da montagem da query string (handleProdWorkspaceBankSlips, v0.0.30):
+ * somente o que foi efetivamente informado é enviado ao Santander. */
+function buildBankSlipsQueryMirror(params) {
+  const entries = [['status', params.status]]
+  for (const key of ['dueDateInitial', 'dueDateFinal', 'paymentDateInitial', 'paymentDateFinal']) {
+    if (params[key]) entries.push([key, params[key]])
+  }
+  if (params.bankNumber) entries.push(['bankNumber', params.bankNumber])
+  if (params.clientNumber) entries.push(['clientNumber', params.clientNumber])
+  if (params.limit !== null && params.limit !== undefined) entries.push(['_limit', String(params.limit)])
+  if (params.offset !== null && params.offset !== undefined) entries.push(['_offset', String(params.offset)])
+  return entries.map(([k, v]) => k + '=' + encodeURIComponent(v)).join('&')
+}
+
+test('v0.0.30: a query do Santander só contém os parâmetros efetivamente informados', () => {
+  // (a) só status — nenhuma data, nenhum parâmetro vazio
+  let q = buildBankSlipsQueryMirror({ status: 'ATIVO' })
+  assert.equal(q, 'status=ATIVO')
+  // (c) status + vencimento
+  q = buildBankSlipsQueryMirror({
+    status: 'LIQUIDADO',
+    dueDateInitial: '2026-11-28',
+    dueDateFinal: '2026-12-06',
+  })
+  assert.equal(q, 'status=LIQUIDADO&dueDateInitial=2026-11-28&dueDateFinal=2026-12-06')
+  // (d) status + data de pagamento (dueDate ausente não é enviado)
+  q = buildBankSlipsQueryMirror({
+    status: 'LIQUIDADO',
+    paymentDateInitial: '2026-11-28',
+    paymentDateFinal: '2026-12-06',
+  })
+  assert.equal(q, 'status=LIQUIDADO&paymentDateInitial=2026-11-28&paymentDateFinal=2026-12-06')
+  // (e) status + bankNumber
+  q = buildBankSlipsQueryMirror({ status: 'ATIVO', bankNumber: '0000000024350' })
+  assert.equal(q, 'status=ATIVO&bankNumber=0000000024350')
+  // (f) paginação
+  q = buildBankSlipsQueryMirror({ status: 'ATIVO', limit: 10, offset: 0 })
+  assert.equal(q, 'status=ATIVO&_limit=10&_offset=0')
+})
+
+/** Espelho da validação de bankNumber (worker.js, v0.0.30): 1 a 13 dígitos. */
+const BANK_SLIPS_BANK_NUMBER_PATTERN_MIRROR = /^\d{1,13}$/
+
+test('v0.0.30: bankNumber aceita 1-13 dígitos com zeros à esquerda e rejeita o resto', () => {
+  assert.equal(BANK_SLIPS_BANK_NUMBER_PATTERN_MIRROR.test('0000000024350'), true)
+  assert.equal(BANK_SLIPS_BANK_NUMBER_PATTERN_MIRROR.test('24350'), true)
+  assert.equal(BANK_SLIPS_BANK_NUMBER_PATTERN_MIRROR.test('24350X'), false)
+  assert.equal(BANK_SLIPS_BANK_NUMBER_PATTERN_MIRROR.test(''), false)
+  assert.equal(BANK_SLIPS_BANK_NUMBER_PATTERN_MIRROR.test('12345678901234'), false) // 14 dígitos
 })
