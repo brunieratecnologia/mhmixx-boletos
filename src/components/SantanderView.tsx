@@ -98,9 +98,9 @@ const billSchema = z.object({
 
 type BillFormValues = z.infer<typeof billSchema>
 
-/** Versão exibida nas telas (v0.0.27 — rota POST /production/workspaces no
- * Worker, criação ÚNICA e controlada; painel inalterado além do badge). */
-const APP_VERSION = '0.0.27'
+/** Versão exibida nas telas (v0.0.28 — rota GET /production/workspaces/bank-slips
+ * no Worker, consulta coletiva somente leitura; painel inalterado além do badge). */
+const APP_VERSION = '0.0.28'
 
 /** Valor monetário no formato brasileiro (ex.: 332.55 → "R$ 332,55"). */
 function formatBRL(value: string | number | null | undefined): string {

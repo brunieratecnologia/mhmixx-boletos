@@ -6,6 +6,7 @@
  * - Produção:   POST /production/auth/token GET /production/bills GET /production/bill-detail
  *               GET /production/workspaces (v0.0.24, somente leitura)
  *               POST /production/workspaces (v0.0.27, criação ÚNICA e controlada)
+ *               GET /production/workspaces/bank-slips (v0.0.28, consulta coletiva)
  *
  * Funções:
  * 1. Obter o access token OAuth 2.0 (client_credentials) do Santander,
@@ -48,6 +49,15 @@ const SANTANDER_PROD_WORKSPACES_URL =
 // --- v0.0.27: criação ÚNICA e controlada de Workspace de cobrança (Produção) ---
 const SANTANDER_PROD_WORKSPACES_CREATE_URL =
   'https://trust-open.api.santander.com.br/collection_bill_management/v2/workspaces'
+// --- v0.0.28: consulta COLETIVA de boletos da Workspace (Produção, somente leitura) ---
+// Workspace ID FIXO no código (criada em homologação v0.0.27, HTTP 201, status
+// ACTIVE): NENHUM parâmetro de workspace é aceito do chamador. O caminho oficial
+// é GET /collection_bill_management/v2/workspaces/{workspaceId}/bank_slips.
+const WORKSPACE_ID = '65507282-a001-4502-b536-d461d2c6afcb'
+const SANTANDER_PROD_WORKSPACE_BANK_SLIPS_URL =
+  'https://trust-open.api.santander.com.br/collection_bill_management/v2/workspaces/' +
+  WORKSPACE_ID +
+  '/bank_slips'
 
 const ROUTE_TOKEN = '/auth/token'
 const ROUTE_BILLS = '/bills'
@@ -57,6 +67,7 @@ const ROUTE_PROD_BILLS = '/production/bills'
 const ROUTE_PROD_BILL_DETAIL = '/production/bill-detail'
 const ROUTE_PROD_BILL_PDF = '/production/bill-pdf'
 const ROUTE_PROD_WORKSPACES = '/production/workspaces'
+const ROUTE_PROD_WORKSPACE_BANK_SLIPS = '/production/workspaces/bank-slips'
 
 // Renova o token 60 segundos antes de expirar.
 const REFRESH_MARGIN_MS = 60_000
@@ -710,6 +721,18 @@ export default {
         return handleProdWorkspaceCreate(request, env)
       }
       return json({ ok: false, error: 'Método não permitido.' }, 405, { Allow: 'GET, POST' })
+    }
+
+    // --- Rota 8 (v0.0.28): GET /production/workspaces/bank-slips — consulta
+    // --- COLETIVA de boletos da Workspace 65507282 (somente leitura).
+    if (url.pathname === ROUTE_PROD_WORKSPACE_BANK_SLIPS) {
+      if (request.method !== 'GET') {
+        return json({ ok: false, error: 'Método não permitido.' }, 405, { Allow: 'GET' })
+      }
+      if (!(await isAuthorized(request, env))) {
+        return json({ ok: false, error: 'Não autorizado.' }, 401, { 'WWW-Authenticate': 'Bearer' })
+      }
+      return handleProdWorkspaceBankSlips(url, env)
     }
 
     return json({ ok: false, error: 'Não encontrado.' }, 404)
@@ -1793,6 +1816,239 @@ async function createWorkspaceOnce(env, startedAt) {
           ' sem o id da Workspace. Confirme em GET /production/workspaces.',
     },
     httpStatus,
+  )
+}
+
+// ==========================================================================
+// v0.0.28 — Consulta COLETIVA de boletos da Workspace (Produção, só leitura)
+// Operação oficial (Santander_API_Cobranca_OpenAPI.txt):
+//   GET /collection_bill_management/v2/workspaces/{workspaceId}/bank_slips
+// Parâmetros oficiais aceitos (query string):
+//   - status          : ATIVO | LIQUIDADO (homologação; a documentação Santander
+//                       informa que a consulta coletiva inicialmente está
+//                       disponível APENAS para LIQUIDADO — o teste experimental
+//                       de ATIVO em Produção é exatamente o objetivo da rota.
+//                       ATIVO NUNCA é substituído por LIQUIDADO).
+//   - dueDateInitial  : YYYY-MM-DD (vencimento inicial)
+//   - dueDateFinal    : YYYY-MM-DD (vencimento final)
+//   - _limit          : 1..50 (inteiro)
+//   - _offset         : >= 0 (inteiro)
+// Workspace ID FIXO no código (nenhum parâmetro de workspace é aceito). Mesma
+// autenticação interna homologada: cachedProdToken/pendingProdRequest, binding
+// mTLS (env.MTLS_CERT.fetch), secrets SANTANDER_PROD_CLIENT_ID/
+// SANTANDER_PROD_CLIENT_SECRET e headers Authorization Bearer +
+// X-Application-Key. Timeout ÚNICO (AbortSignal.timeout), sem retentativa
+// automática. Diagnóstico sanitizado (sanitize): nunca URL completa, tokens,
+// credenciais ou dados pessoais. Paginação e dados do Santander preservados.
+// ==========================================================================
+
+// Timeout ÚNICO da chamada GET ao Santander (uma tentativa, sem retentativa).
+const WORKSPACE_BANK_SLIPS_TIMEOUT_MS = 30_000
+// _limit oficial: entre 1 e 50; _offset não negativo.
+const BANK_SLIPS_LIMIT_MIN = 1
+const BANK_SLIPS_LIMIT_MAX = 50
+// Datas oficiais no formato ISO YYYY-MM-DD (validação estrita: mês 01-12 e dia
+// 01-31; a consistência da data em si é responsabilidade do Santander).
+const BANK_SLIPS_DATE_PATTERN = /^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$/
+// Status de homologação (case-insensitive na entrada; enviado em maiúsculas).
+const BANK_SLIPS_STATUS_ALLOWED = ['ATIVO', 'LIQUIDADO']
+
+/** Valida e normaliza os parâmetros oficiais da consulta coletiva. */
+function parseBankSlipsParams(url) {
+  const raw = (name) => (url.searchParams.get(name) || '').trim()
+  const status = raw('status').toUpperCase()
+  const dueDateInitial = raw('dueDateInitial')
+  const dueDateFinal = raw('dueDateFinal')
+  const limitRaw = raw('_limit')
+  const offsetRaw = raw('_offset')
+
+  if (!BANK_SLIPS_STATUS_ALLOWED.includes(status)) {
+    return {
+      error:
+        "Parâmetro status inválido: informe 'ATIVO' ou 'LIQUIDADO' (a consulta coletiva oficialmente cobre LIQUIDADO; ATIVO é o teste experimental desta homologação).",
+    }
+  }
+  if (!BANK_SLIPS_DATE_PATTERN.test(dueDateInitial)) {
+    return {
+      error:
+        'Parâmetro dueDateInitial inválido: informe a data no formato YYYY-MM-DD (ex.: 2026-11-28).',
+    }
+  }
+  if (!BANK_SLIPS_DATE_PATTERN.test(dueDateFinal)) {
+    return {
+      error:
+        'Parâmetro dueDateFinal inválido: informe a data no formato YYYY-MM-DD (ex.: 2026-12-06).',
+    }
+  }
+  if (dueDateFinal < dueDateInitial) {
+    return {
+      error:
+        'Parâmetros de data inconsistentes: dueDateFinal deve ser maior ou igual a dueDateInitial.',
+    }
+  }
+  const limit = Number(limitRaw)
+  if (
+    !/^\d+$/.test(limitRaw) ||
+    !Number.isInteger(limit) ||
+    limit < BANK_SLIPS_LIMIT_MIN ||
+    limit > BANK_SLIPS_LIMIT_MAX
+  ) {
+    return { error: 'Parâmetro _limit inválido: informe um inteiro entre 1 e 50.' }
+  }
+  const offset = Number(offsetRaw)
+  if (!/^\d+$/.test(offsetRaw) || !Number.isInteger(offset) || offset < 0) {
+    return { error: 'Parâmetro _offset inválido: informe um inteiro maior ou igual a 0.' }
+  }
+
+  return { status, dueDateInitial, dueDateFinal, limit, offset }
+}
+
+/** Consulta coletiva de boletos da Workspace em PRODUÇÃO (leitura apenas). */
+async function handleProdWorkspaceBankSlips(url, env) {
+  const startedAt = Date.now()
+
+  const params = parseBankSlipsParams(url)
+  if (params.error) {
+    return json(
+      {
+        ok: false,
+        environment: 'production',
+        error_stage: 'validation',
+        workspace_id: WORKSPACE_ID,
+        error: params.error,
+      },
+      400,
+    )
+  }
+
+  // Garante o Access Token de PRODUÇÃO (mesmo fluxo e cache da /production/auth/token).
+  const tokenOutcome = await getProdTokenStatus(env)
+  if (!tokenOutcome.body || tokenOutcome.body.ok !== true) {
+    return json(
+      { ok: false, error_stage: 'token', ...(tokenOutcome.body || {}) },
+      tokenOutcome.status || 502,
+    )
+  }
+
+  // Query string oficial — somente os parâmetros validados; o Workspace ID é
+  // FIXO no código (nada do chamador entra no destino).
+  const target =
+    SANTANDER_PROD_WORKSPACE_BANK_SLIPS_URL +
+    '?status=' +
+    encodeURIComponent(params.status) +
+    '&dueDateInitial=' +
+    encodeURIComponent(params.dueDateInitial) +
+    '&dueDateFinal=' +
+    encodeURIComponent(params.dueDateFinal) +
+    '&_limit=' +
+    encodeURIComponent(String(params.limit)) +
+    '&_offset=' +
+    encodeURIComponent(String(params.offset))
+
+  let upstream
+  try {
+    upstream = await env.MTLS_CERT.fetch(target, {
+      method: 'GET',
+      headers: {
+        Authorization: 'Bearer ' + cachedProdToken.value,
+        'X-Application-Key': env.SANTANDER_PROD_CLIENT_ID,
+        Accept: 'application/json',
+      },
+      redirect: 'manual',
+      signal: AbortSignal.timeout(WORKSPACE_BANK_SLIPS_TIMEOUT_MS),
+    })
+  } catch (err) {
+    return json(
+      {
+        ok: false,
+        environment: 'production',
+        http_status: null,
+        error_stage: 'transport',
+        error:
+          'Falha de transporte ou timeout com o Santander de produção (sem resposta HTTP). NÃO houve retentativa automática.',
+        transport_message: sanitize(err && err.message, env),
+        elapsed_ms: Date.now() - startedAt,
+      },
+      502,
+    )
+  }
+
+  const elapsedMs = Date.now() - startedAt
+  const httpStatus = upstream.status
+  const base = {
+    environment: 'production',
+    workspace_id: WORKSPACE_ID,
+    http_status: httpStatus,
+    elapsed_ms: elapsedMs,
+    content_type: sanitize(upstream.headers.get('content-type') || undefined, env),
+    ...extractTraceId(upstream.headers),
+  }
+
+  if (httpStatus >= 300 && httpStatus < 400) {
+    return json(
+      {
+        ok: false,
+        http_status: null,
+        ...base,
+        error_stage: 'redirect',
+        error: `Redirecionamento HTTP ${httpStatus} bloqueado: o gateway não segue redirecionamentos do Santander.`,
+        location_host: locationHost(upstream.headers.get('location')),
+      },
+      502,
+    )
+  }
+
+  if (!upstream.ok) {
+    const details = await readErrorDetails(upstream, env)
+    return json(
+      {
+        ok: false,
+        http_status: null,
+        ...base,
+        error_stage: 'http',
+        error: `O Santander de produção recusou a consulta coletiva de boletos (HTTP ${httpStatus}).`,
+        ...details,
+      },
+      502,
+    )
+  }
+
+  let data
+  try {
+    data = await upstream.json()
+  } catch {
+    return json(
+      {
+        ok: false,
+        http_status: null,
+        ...base,
+        error_stage: 'response',
+        error: 'Resposta da consulta coletiva do Santander de produção não é JSON válido.',
+      },
+      502,
+    )
+  }
+
+  // Paginação e dados do Santander preservados (devolvidos íntegros em
+  // "result"): o backend Skip é quem sanitiza antes de entregar ao frontend.
+  return json(
+    {
+      ok: true,
+      environment: 'production',
+      error_stage: null,
+      http_status: httpStatus,
+      elapsed_ms: elapsedMs,
+      workspace_id: WORKSPACE_ID,
+      query: {
+        status: params.status,
+        dueDateInitial: params.dueDateInitial,
+        dueDateFinal: params.dueDateFinal,
+        _limit: params.limit,
+        _offset: params.offset,
+      },
+      result: data,
+    },
+    200,
   )
 }
 

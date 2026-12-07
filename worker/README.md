@@ -14,6 +14,7 @@ Este Worker é um **gateway** que recebe uma requisição autenticada, faz a aut
 - **Segunda via em PDF (v0.0.18, ETAPA 06):** `POST /production/bill-pdf` — implementada; detalhes na seção "ETAPA 06" ao final deste README.
 - **Consulta de Workspaces (v0.0.24, somente leitura):** `GET /production/workspaces` — detalhes na seção "v0.0.24" ao final deste README.
 - **Criação ÚNICA e controlada de Workspace (v0.0.27):** `POST /production/workspaces` — detalhes na seção "v0.0.27" ao final deste README. **Execução manual, uma única vez** (o responsável usa o comando autorizado documentado lá; nada é criado automaticamente).
+- **Consulta COLETIVA de boletos da Workspace (v0.0.28, somente leitura):** `GET /production/workspaces/bank-slips` — detalhes na seção "v0.0.28" ao final deste README.
 
 > **Regra de ouro:** o arquivo `key.pem` é a **chave privada** do seu certificado. Ele nunca deve ser enviado para o GitHub, colado em chats ou guardado dentro da pasta do projeto.
 
@@ -670,3 +671,71 @@ npx wrangler deploy
 ```
 
 Até publicar, `POST /production/workspaces` responde `404` no gateway atual; o restante (rotas homologadas) continua funcionando como antes. **Nenhuma rota homologada foi alterada**, nada foi executado automaticamente e nenhum secret/certificado/webhook foi modificado.
+
+---
+
+## v0.0.28 — Consulta COLETIVA de boletos da Workspace em Produção (SOMENTE LEITURA)
+
+Nova rota no Worker, espelhando a operação oficial `GET /collection_bill_management/v2/workspaces/{workspaceId}/bank_slips` (arquivo `Santander_API_Cobranca_OpenAPI.txt`):
+
+| Rota | Método | Uso |
+|---|---|---|
+| `/production/workspaces/bank-slips` | GET | **Produção** (destino fixo `https://trust-open.api.santander.com.br/collection_bill_management/v2/workspaces/65507282-a001-4502-b536-d461d2c6afcb/bank_slips`) |
+
+### Finalidade (somente leitura)
+
+- **Comprovar experimentalmente** se a API Santander de Produção permite listar **coletivamente** boletos ativos e vencidos, inclusive aqueles registrados originalmente pelo SIC.
+- **Aviso importante da documentação Santander:** a consulta coletiva inicialmente está disponível **apenas para o status LIQUIDADO**. O objetivo deste teste é verificar se o status **ATIVO** já está disponível em Produção. A rota **NÃO substitui** automaticamente ATIVO por LIQUIDADO — o parâmetro é repassado exatamente como informado.
+- A Workspace ID é **FIXA no código** (`65507282-a001-4502-b536-d461d2c6afcb`, criada em homologação na v0.0.27 com HTTP 201, status ACTIVE, tipo BILLING, convênio 006261558) — **nenhum parâmetro de workspace é aceito do chamador**.
+- **Estritamente somente leitura:** nenhum Workspace é criado/alterado, nenhum boleto é emitido/alterado/baixado, nenhum webhook é ativado — apenas `GET`.
+
+### Parâmetros (query string) e validações
+
+| Parâmetro | Valores aceitos | Inválido → HTTP 400 |
+|---|---|---|
+| `status` | `ATIVO` ou `LIQUIDADO` (case-insensitive) | status fora dessa lista |
+| `dueDateInitial` | data `YYYY-MM-DD` (ex.: `2026-11-28`) | formato inválido |
+| `dueDateFinal` | data `YYYY-MM-DD` (ex.: `2026-12-06`) | formato inválido ou anterior à inicial |
+| `_limit` | inteiro entre **1 e 50** | 0, negativo, não inteiro ou > 50 |
+| `_offset` | inteiro **≥ 0** | negativo ou não inteiro |
+
+### Segurança (obrigatória)
+
+- **Mesma autenticação das demais rotas `/production/*`**: Bearer `SANTANDER_GATEWAY_TOKEN`, comparação em tempo constante. **Sem o token, a rota responde `401`** sem chamar o Santander.
+- **Autenticação Santander reutilizada integralmente** (nada novo): cache `cachedProdToken`/`pendingProdRequest`, binding mTLS (`env.MTLS_CERT.fetch`), secrets `SANTANDER_PROD_CLIENT_ID`/`SANTANDER_PROD_CLIENT_SECRET` e headers `Authorization: Bearer` + `X-Application-Key`.
+- **Timeout ÚNICO** (`AbortSignal.timeout`, 30 s), **sem retentativa automática**.
+- **Diagnóstico sanitizado** (`sanitize` existente): só `http_status`, `elapsed_ms`, `content_type` e headers de rastreamento — **nunca URL completa, tokens, credenciais ou dados pessoais**. Nenhum `console.log`.
+- **Paginação e dados do Santander preservados**: o corpo de sucesso devolve `result` com a resposta íntegra do Santander (incluindo a paginação) e um eco `query` dos parâmetros validados.
+
+### Comando de homologação (PowerShell) — primeiro teste previsto
+
+```powershell
+$base = "https://mhmixx-boletos-gateway.<seu-subdominio>.workers.dev"
+$gw   = Read-Host "Cole o SANTANDER_GATEWAY_TOKEN"
+
+# Primeiro teste previsto: status ATIVO (experimental), vencimentos 28/11/2026
+# a 06/12/2026. Boleto de referência esperado: MALIBU QUIOSQUE, Nosso Número
+# 24350, R$ 332,55, vencimento 28/11/2026, status Ativo.
+curl.exe -s "$base/production/workspaces/bank-slips?status=ATIVO&dueDateInitial=2026-11-28&dueDateFinal=2026-12-06&_limit=50&_offset=0" -H "Authorization: Bearer $gw"
+
+# Contraprova com o status oficialmente disponível (LIQUIDADO)
+curl.exe -s "$base/production/workspaces/bank-slips?status=LIQUIDADO&dueDateInitial=2026-11-28&dueDateFinal=2026-12-06&_limit=50&_offset=0" -H "Authorization: Bearer $gw"
+
+# Sem token -> 401 (a rota não chama o Santander)
+curl.exe -i "$base/production/workspaces/bank-slips?status=ATIVO&dueDateInitial=2026-11-28&dueDateFinal=2026-12-06&_limit=50&_offset=0"
+
+# _limit=51 -> 400 (limite oficial é 1..50)
+curl.exe -i "$base/production/workspaces/bank-slips?status=ATIVO&dueDateInitial=2026-11-28&dueDateFinal=2026-12-06&_limit=51&_offset=0" -H "Authorization: Bearer $gw"
+```
+
+> **Interpretação:** se `status=ATIVO` devolver HTTP 200 com o boleto MALIBU QUIOSQUE (Nosso Número 24350), a consulta coletiva de ativos já está disponível em Produção. Se devolver HTTP 502 com `error_stage: "http"`, o diagnóstico sanitizado (`oauth_error`, `upstream_message` e `http_status`) mostrará a recusa do Santander — o resultado experimental esperado enquanto o status ATIVO não estiver liberado.
+
+### Publicação (manual, obrigatória)
+
+```powershell
+git pull
+cd worker
+npx wrangler deploy
+```
+
+Até publicar, `GET /production/workspaces/bank-slips` responde `404` no gateway atual; o restante (rotas homologadas) continua funcionando como antes. **Nenhuma rota homologada foi alterada**, nenhum secret/certificado foi modificado, nada foi executado automaticamente.
