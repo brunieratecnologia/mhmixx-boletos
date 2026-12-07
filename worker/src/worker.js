@@ -7,6 +7,7 @@
  *               GET /production/workspaces (v0.0.24, somente leitura)
  *               POST /production/workspaces (v0.0.27, criação ÚNICA e controlada)
  *               GET /production/workspaces/bank-slips (v0.0.28, consulta coletiva)
+ *               (v0.0.28 re-verificada: QA completo sobre o estado commitado)
  *
  * Funções:
  * 1. Obter o access token OAuth 2.0 (client_credentials) do Santander,
