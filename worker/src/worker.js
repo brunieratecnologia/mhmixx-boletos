@@ -5,6 +5,7 @@
  * - Sandbox:    POST /auth/token            GET /bills            GET /bill-detail
  * - Produção:   POST /production/auth/token GET /production/bills GET /production/bill-detail
  *               GET /production/workspaces (v0.0.24, somente leitura)
+ *               POST /production/workspaces (v0.0.27, criação ÚNICA e controlada)
  *
  * Funções:
  * 1. Obter o access token OAuth 2.0 (client_credentials) do Santander,
@@ -44,6 +45,9 @@ const SANTANDER_PROD_BILL_PDF_URL =
 // --- v0.0.24: consulta SOMENTE-LEITURA de Workspaces de cobrança (Produção) ---
 const SANTANDER_PROD_WORKSPACES_URL =
   'https://trust-open.api.santander.com.br/collection_bill_management/v2/workspaces/'
+// --- v0.0.27: criação ÚNICA e controlada de Workspace de cobrança (Produção) ---
+const SANTANDER_PROD_WORKSPACES_CREATE_URL =
+  'https://trust-open.api.santander.com.br/collection_bill_management/v2/workspaces'
 
 const ROUTE_TOKEN = '/auth/token'
 const ROUTE_BILLS = '/bills'
@@ -121,6 +125,9 @@ let pendingRequest = null // evita várias chamadas simultâneas ao Santander Sa
 // Produção (Etapa 04): cache independente; falha de produção não afeta o Sandbox.
 let cachedProdToken = null
 let pendingProdRequest = null
+// v0.0.27 — trava em memória da criação ÚNICA de Workspace (POST): impede
+// criações concorrentes/repetidas dentro da mesma instância do Worker.
+let workspaceCreateInFlight = false
 
 // ==========================================================================
 // ETAPA 06 — Segunda via OFICIAL em PDF (Produção)
@@ -691,14 +698,18 @@ export default {
     }
 
     // --- Rota 6 (v0.0.24): GET /production/workspaces — consulta SOMENTE-LEITURA ---
+    // --- Rota 7 (v0.0.27): POST /production/workspaces — criação ÚNICA controlada ---
     if (url.pathname === ROUTE_PROD_WORKSPACES) {
-      if (request.method !== 'GET') {
-        return json({ ok: false, error: 'Método não permitido.' }, 405, { Allow: 'GET' })
-      }
       if (!(await isAuthorized(request, env))) {
         return json({ ok: false, error: 'Não autorizado.' }, 401, { 'WWW-Authenticate': 'Bearer' })
       }
-      return handleProdWorkspaces(env)
+      if (request.method === 'GET') {
+        return handleProdWorkspaces(env)
+      }
+      if (request.method === 'POST') {
+        return handleProdWorkspaceCreate(request, env)
+      }
+      return json({ ok: false, error: 'Método não permitido.' }, 405, { Allow: 'GET, POST' })
     }
 
     return json({ ok: false, error: 'Não encontrado.' }, 404)
@@ -1456,6 +1467,332 @@ async function handleProdWorkspaces(env) {
       workspaces: data,
     },
     200,
+  )
+}
+
+// ==========================================================================
+// v0.0.27 — Criação ÚNICA e controlada de Workspace de cobrança (Produção)
+// Operação oficial (manual "API de Cobrança" v2.2, seção 5.3.1): POST
+// /collection_bill_management/v2/workspaces em trust-open.api.santander.com.br.
+// - O campo `id` (UUID) é OPCIONAL na especificação oficial: quando omitido, o
+//   Santander gera e devolve o código de identificação na response. Por isso o
+//   Worker NÃO gera UUID — a guarda contra duplicidade é a checagem prévia do
+//   GET de Workspaces (mesma lógica da rota v0.0.24, reusada) + trava em
+//   memória (workspaceCreateInFlight).
+// - Payload FIXO (formato do RequestWorkspaceExample oficial): type "BILLING",
+//   description "MHMIXX BOLETOS", covenants [{ code: "006261558" }] e webhooks
+//   de boleto/pix DESATIVADOS. webhookURL NÃO é configurado e NENHUM parâmetro
+//   bancário do chamador é aceito (o corpo só pode trazer { "confirm": true }).
+// - Confirmação obrigatória: sem { "confirm": true } a rota responde 400 e
+//   NÃO chama o Santander.
+// - SEM retentativa automática do POST: em timeout/transporte a resposta traz
+//   diagnóstico e instrui a RECONSULTAR GET /production/workspaces antes de
+//   qualquer nova tentativa (a criação pode ter ocorrido no Santander).
+// - A rota só expõe a capacidade: a execução real é MANUAL, pelo responsável.
+// ==========================================================================
+
+// Convênio ÚNICO autorizado a ter Workspace — hardcode, nunca do chamador.
+const WORKSPACE_COVENANT_CODE = '006261558'
+const WORKSPACE_DESCRIPTION = 'MHMIXX BOLETOS'
+// Timeout ÚNICO do POST ao Santander (uma tentativa, sem retentativa).
+const WORKSPACE_CREATE_TIMEOUT_MS = 30_000
+// Chaves plausíveis do identificador da Workspace na resposta oficial.
+const WORKSPACE_ID_KEYS = ['id', 'Id', 'ID', 'workspaceId', 'workspace_id', 'WorkspaceId']
+
+/** Payload fixo do RequestWorkspaceExample (sem webhookURL; webhooks off). */
+function buildWorkspacePayload() {
+  return {
+    type: 'BILLING',
+    description: WORKSPACE_DESCRIPTION,
+    covenants: [{ code: WORKSPACE_COVENANT_CODE }],
+    bankSlipBillingWebhookActive: false,
+    pixBillingWebhookActive: false,
+  }
+}
+
+/**
+ * Procura, em qualquer nível da resposta do GET de Workspaces, um objeto cujo
+ * array `covenants` contenha o convênio autorizado (comparação como texto).
+ */
+function findWorkspaceByCovenant(value, depth = 0) {
+  if (!value || typeof value !== 'object' || depth > 6) return null
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      const found = findWorkspaceByCovenant(item, depth + 1)
+      if (found) return found
+    }
+    return null
+  }
+  const covenants = value.covenants
+  if (Array.isArray(covenants)) {
+    const hit = covenants.some((covenant) => {
+      if (!covenant || typeof covenant !== 'object') return false
+      return String(covenant.code ?? '').trim() === WORKSPACE_COVENANT_CODE
+    })
+    if (hit) return value
+  }
+  for (const key of Object.keys(value)) {
+    const found = findWorkspaceByCovenant(value[key], depth + 1)
+    if (found) return found
+  }
+  return null
+}
+
+/** Identificador da Workspace na resposta oficial (menor profundidade, BFS). */
+function extractWorkspaceId(value, depth = 0) {
+  if (!value || typeof value !== 'object' || depth > 6) return null
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      const found = extractWorkspaceId(item, depth + 1)
+      if (found !== null) return found
+    }
+    return null
+  }
+  for (const key of WORKSPACE_ID_KEYS) {
+    const candidate = value[key]
+    if (typeof candidate === 'string' && candidate.trim() !== '') return candidate.trim()
+    if (typeof candidate === 'number' && Number.isFinite(candidate)) return candidate
+  }
+  for (const key of Object.keys(value)) {
+    const found = extractWorkspaceId(value[key], depth + 1)
+    if (found !== null) return found
+  }
+  return null
+}
+
+/**
+ * Roteia o POST /production/workspaces (v0.0.27): exige a confirmação explícita
+ * { "confirm": true } (sem isso, erro SEM chamar o Santander) e garante uma
+ * única criação por vez na instância do Worker (trava em memória).
+ */
+async function handleProdWorkspaceCreate(request, env) {
+  const startedAt = Date.now()
+
+  let body = null
+  try {
+    body = await request.json()
+  } catch {
+    body = null
+  }
+
+  if (!body || body.confirm !== true) {
+    return json(
+      {
+        ok: false,
+        environment: 'production',
+        error_stage: 'confirmation',
+        covenant: WORKSPACE_COVENANT_CODE,
+        error:
+          'A criação de Workspace é uma operação ÚNICA e sensível. Para executá-la, envie o corpo {"confirm": true} com o Bearer SANTANDER_GATEWAY_TOKEN. Nada foi enviado ao Santander.',
+      },
+      400,
+    )
+  }
+
+  if (workspaceCreateInFlight) {
+    return json(
+      {
+        ok: false,
+        environment: 'production',
+        error_stage: 'busy',
+        covenant: WORKSPACE_COVENANT_CODE,
+        error:
+          'Já existe uma criação de Workspace em andamento nesta instância do Worker. Aguarde e RECONSULTE GET /production/workspaces antes de tentar novamente.',
+      },
+      409,
+    )
+  }
+
+  workspaceCreateInFlight = true
+  try {
+    return await createWorkspaceOnce(env, startedAt)
+  } finally {
+    workspaceCreateInFlight = false
+  }
+}
+
+/** Execução única: checagem prévia obrigatória + POST com payload fixo. */
+async function createWorkspaceOnce(env, startedAt) {
+  // 1. Garante o Access Token de PRODUÇÃO (mesmo fluxo e cache homologados).
+  const tokenOutcome = await getProdTokenStatus(env)
+  if (!tokenOutcome.body || tokenOutcome.body.ok !== true) {
+    return json(
+      { ok: false, error_stage: 'token', ...(tokenOutcome.body || {}) },
+      tokenOutcome.status || 502,
+    )
+  }
+
+  // 2. Checagem prévia OBRIGATÓRIA — reusa a lógica da rota GET (v0.0.24).
+  //    Se já houver Workspace do convênio autorizado, NÃO cria outra.
+  const existingResponse = await handleProdWorkspaces(env)
+  let existingBody = null
+  try {
+    existingBody = await existingResponse.json()
+  } catch {
+    existingBody = null
+  }
+  if (!existingResponse.ok || !existingBody || existingBody.ok !== true) {
+    return json(
+      {
+        ok: false,
+        environment: 'production',
+        error_stage: 'precheck',
+        covenant: WORKSPACE_COVENANT_CODE,
+        precheck: existingBody || null,
+        error:
+          'A checagem prévia de Workspaces falhou; nada foi criado. RECONSULTE GET /production/workspaces antes de tentar novamente.',
+        elapsed_ms: Date.now() - startedAt,
+      },
+      existingResponse.status || 502,
+    )
+  }
+
+  const existing = findWorkspaceByCovenant(existingBody.workspaces)
+  if (existing) {
+    return json(
+      {
+        ok: true,
+        environment: 'production',
+        created: false,
+        already_exists: true,
+        error_stage: null,
+        http_status: existingBody.http_status ?? 200,
+        workspace_id: extractWorkspaceId(existing),
+        covenant: WORKSPACE_COVENANT_CODE,
+        elapsed_ms: Date.now() - startedAt,
+        message:
+          'Workspace já existente para o convênio ' +
+          WORKSPACE_COVENANT_CODE +
+          ' — nada foi criado.',
+      },
+      200,
+    )
+  }
+
+  // 3. POST ÚNICO ao Santander — payload fixo, sem dados do chamador, SEM
+  //    retentativa automática.
+  let upstream
+  try {
+    upstream = await env.MTLS_CERT.fetch(SANTANDER_PROD_WORKSPACES_CREATE_URL, {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer ' + cachedProdToken.value,
+        'X-Application-Key': env.SANTANDER_PROD_CLIENT_ID,
+        Accept: 'application/json',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(buildWorkspacePayload()),
+      redirect: 'manual',
+      signal: AbortSignal.timeout(WORKSPACE_CREATE_TIMEOUT_MS),
+    })
+  } catch (err) {
+    return json(
+      {
+        ok: false,
+        environment: 'production',
+        http_status: null,
+        error_stage: 'transport',
+        covenant: WORKSPACE_COVENANT_CODE,
+        error:
+          'Falha de transporte ou timeout ao criar a Workspace (sem resposta HTTP). NÃO houve retentativa automática: RECONSULTE GET /production/workspaces para verificar se a Workspace foi criada antes de tentar novamente.',
+        transport_message: sanitize(err && err.message, env),
+        elapsed_ms: Date.now() - startedAt,
+      },
+      502,
+    )
+  }
+
+  const httpStatus = upstream.status
+  const base = {
+    environment: 'production',
+    covenant: WORKSPACE_COVENANT_CODE,
+    http_status: httpStatus,
+    ...extractTraceId(upstream.headers),
+  }
+
+  if (httpStatus >= 300 && httpStatus < 400) {
+    return json(
+      {
+        ok: false,
+        error_stage: 'redirect',
+        error: `Redirecionamento HTTP ${httpStatus} bloqueado: o gateway não segue redirecionamentos do Santander. RECONSULTE GET /production/workspaces.`,
+        location_host: locationHost(upstream.headers.get('location')),
+        ...base,
+      },
+      502,
+    )
+  }
+
+  if (!upstream.ok) {
+    const details = await readErrorDetails(upstream, env)
+    return json(
+      {
+        ok: false,
+        error_stage: 'http',
+        error: `O Santander recusou a criação da Workspace (HTTP ${httpStatus}). NÃO houve retentativa automática: RECONSULTE GET /production/workspaces.`,
+        ...details,
+        ...base,
+      },
+      502,
+    )
+  }
+
+  let data
+  try {
+    data = await upstream.json()
+  } catch {
+    return json(
+      {
+        ok: false,
+        error_stage: 'response',
+        error:
+          'Resposta da criação da Workspace do Santander não é JSON válido. RECONSULTE GET /production/workspaces.',
+        ...base,
+        elapsed_ms: Date.now() - startedAt,
+      },
+      502,
+    )
+  }
+
+  // Resposta resumida e sanitizada: só campos não sensíveis (nunca o corpo
+  // bruto, tokens, credenciais ou URL).
+  const summary = {
+    id: extractWorkspaceId(data),
+    type: typeof data?.type === 'string' ? sanitize(data.type, env) || null : null,
+    description:
+      typeof data?.description === 'string' ? sanitize(data.description, env) || null : null,
+    status: typeof data?.status === 'string' ? sanitize(data.status, env) || null : null,
+    covenants: Array.isArray(data?.covenants)
+      ? data.covenants
+          .map((covenant) =>
+            covenant && typeof covenant === 'object' && covenant.code != null
+              ? String(covenant.code)
+              : null,
+          )
+          .filter(Boolean)
+      : [],
+  }
+
+  return json(
+    {
+      ok: true,
+      environment: 'production',
+      created: true,
+      already_exists: false,
+      error_stage: null,
+      http_status: httpStatus,
+      workspace_id: summary.id,
+      workspace_status: summary.status,
+      covenant: WORKSPACE_COVENANT_CODE,
+      workspace: summary,
+      elapsed_ms: Date.now() - startedAt,
+      note: summary.id
+        ? null
+        : 'O Santander respondeu ' +
+          httpStatus +
+          ' sem o id da Workspace. Confirme em GET /production/workspaces.',
+    },
+    httpStatus,
   )
 }
 

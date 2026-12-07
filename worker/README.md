@@ -13,6 +13,7 @@ Este Worker é um **gateway** que recebe uma requisição autenticada, faz a aut
 - **Consulta detalhada (v0.0.13):** `GET /bill-detail` (Sandbox) e `GET /production/bill-detail` (Produção) implementam a operação oficial `GET /bills/{bill_id}?tipoConsulta=bankslip`, com `bill_id = <beneficiaryCode>.<bankNumber>` (parâmetro `BillId` do YAML).
 - **Segunda via em PDF (v0.0.18, ETAPA 06):** `POST /production/bill-pdf` — implementada; detalhes na seção "ETAPA 06" ao final deste README.
 - **Consulta de Workspaces (v0.0.24, somente leitura):** `GET /production/workspaces` — detalhes na seção "v0.0.24" ao final deste README.
+- **Criação ÚNICA e controlada de Workspace (v0.0.27):** `POST /production/workspaces` — detalhes na seção "v0.0.27" ao final deste README. **Execução manual, uma única vez** (o responsável usa o comando autorizado documentado lá; nada é criado automaticamente).
 
 > **Regra de ouro:** o arquivo `key.pem` é a **chave privada** do seu certificado. Ele nunca deve ser enviado para o GitHub, colado em chats ou guardado dentro da pasta do projeto.
 
@@ -600,3 +601,72 @@ npx wrangler deploy
 ```
 
 Até publicar, `GET /production/workspaces` responde `404` no gateway atual; o restante (rotas homologadas) continua funcionando como antes.
+
+---
+
+## v0.0.27 — Criação ÚNICA e controlada de Workspace em Produção
+
+Nova rota no Worker, espelhando a operação oficial `POST /collection_bill_management/v2/workspaces` (manual "API de Cobrança" v2.2, seção 5.3.1):
+
+| Rota | Método | Uso |
+|---|---|---|
+| `/production/workspaces` | POST | **Produção** (destino fixo `https://trust-open.api.santander.com.br/collection_bill_management/v2/workspaces`) — a rota só **expõe a capacidade**; a execução real é **manual e única**, pelo responsável |
+
+### Finalidade
+
+- Criar **uma única** Workspace de cobrança para o convênio `006261558`, com o **payload fixo** do `RequestWorkspaceExample` oficial — **nenhum parâmetro bancário do chamador é aceito** (o corpo pode conter apenas `{ "confirm": true }`):
+
+```json
+{
+  "type": "BILLING",
+  "description": "MHMIXX BOLETOS",
+  "covenants": [ { "code": "006261558" } ],
+  "bankSlipBillingWebhookActive": false,
+  "pixBillingWebhookActive": false
+}
+```
+
+- `webhookURL` **não** é configurado (webhooks de boleto e PIX desativados).
+- O campo `id` (UUID) é **opcional** na especificação oficial: quando omitido, o Santander gera e devolve o código na response — por isso o Worker não gera UUID.
+
+### Segurança (obrigatória)
+
+- **Mesma autenticação interna das demais rotas `/production/*`**: Bearer `SANTANDER_GATEWAY_TOKEN`, comparação em tempo constante. **Sem o token, a rota responde `401`** sem chamar o Santander.
+- **Confirmação explícita obrigatória**: sem o corpo `{ "confirm": true }`, responde `400` (`error_stage: "confirmation"`) e **não chama o Santander**.
+- **Checagem prévia obrigatória**: antes de qualquer POST, reusa a lógica do `GET /production/workspaces` (v0.0.24); se já existir Workspace com o convênio `006261558` no retorno, devolve o `workspace_id` dela com `"already_exists": true` e `"created": false` — **sem criar outra**.
+- **Trava em memória** (`workspaceCreateInFlight`): impede criações concorrentes/repetidas na mesma instância do Worker (`409 busy` enquanto um POST está em andamento).
+- **Sem retentativa automática do POST**: em timeout/falha de transporte a resposta traz `error_stage: "transport"` e instrui a **reconsultar** `GET /production/workspaces` antes de nova tentativa (a criação pode ter ocorrido no Santander); erros 3xx e HTTP recebem o mesmo aviso.
+- **Diagnóstico sanitizado**: só `http_status`, `workspace_id`, `workspace_status`, `covenants`, `covenant`, `error_stage`, `elapsed_ms` e headers de rastreamento — **nunca URL completa, tokens, Client ID/Secret, credenciais ou corpo bruto**.
+- Reaproveita integralmente a autenticação Santander Produção homologada: cache `cachedProdToken`/`pendingProdRequest`, binding mTLS (`env.MTLS_CERT.fetch`), secrets `SANTANDER_PROD_CLIENT_ID`/`SANTANDER_PROD_CLIENT_SECRET` e header `X-Application-Key` — **nenhum secret novo**.
+
+### Comando autorizado (PowerShell) — execução ÚNICA
+
+> **Aviso: execute UMA ÚNICA VEZ.** A checagem prévia protege contra duplicidade, mas o POST é a operação real de criação. Depois de `created: true`, **não repita o comando**.
+
+```powershell
+$base = "https://mhmixx-boletos-gateway.<seu-subdominio>.workers.dev"
+$gw   = Read-Host "Cole o SANTANDER_GATEWAY_TOKEN"
+
+# 1. Reconsulte as Workspaces existentes ANTES de criar (se já houver Workspace
+#    do convênio 006261558, NÃO execute o passo 2 — use a existente).
+curl.exe -s "$base/production/workspaces" -H "Authorization: Bearer $gw"
+
+# 2. Criação ÚNICA e controlada (exige {"confirm": true} — sem isso, HTTP 400
+#    e nada é enviado ao Santander). UMA ÚNICA VEZ.
+curl.exe -i -X POST "$base/production/workspaces" -H "Authorization: Bearer $gw" -H "Content-Type: application/json" -d '{\"confirm\": true}'
+
+# 3. Sem token -> 401 (a rota não chama o Santander)
+curl.exe -i "$base/production/workspaces"
+```
+
+Resposta em sucesso (`HTTP 201`): `ok: true`, `created: true`, `already_exists: false`, `http_status: 201`, `workspace_id` (UUID devolvido pelo Santander), `workspace_status`, `covenants: ["006261558"]` e `elapsed_ms`. Se o id não vier no corpo, confirme em `GET /production/workspaces`.
+
+### Publicação (manual, obrigatória)
+
+```powershell
+git pull
+cd worker
+npx wrangler deploy
+```
+
+Até publicar, `POST /production/workspaces` responde `404` no gateway atual; o restante (rotas homologadas) continua funcionando como antes. **Nenhuma rota homologada foi alterada**, nada foi executado automaticamente e nenhum secret/certificado/webhook foi modificado.
