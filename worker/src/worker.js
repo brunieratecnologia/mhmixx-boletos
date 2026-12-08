@@ -7,8 +7,9 @@
  *               GET /production/workspaces (v0.0.24, somente leitura)
  *               POST /production/workspaces (v0.0.27, criação ÚNICA e controlada)
  *               GET /production/workspaces/bank-slips (v0.0.28, consulta coletiva)
- *               (v0.0.30: parâmetros opcionais dueDate*/paymentDate*/bankNumber/
- *               clientNumber/_limit/_offset — só os informados são enviados;
+ *               (v0.0.30: parâmetros opcionais dueDate inicial/final,
+ *               paymentDate inicial/final, bankNumber, clientNumber,
+ *               _limit e _offset — só os informados são enviados;
  *               diagnóstico 400 com TODAS as validações, sanitização recursiva)
  *               (v0.0.28 re-verificada: QA completo sobre o estado commitado)
  *
@@ -1955,7 +1956,14 @@ function parseBankSlipsParams(url) {
     }
   }
 
-  return { status, ...dates, bankNumber: bankNumber || null, clientNumber: clientNumber || null, limit, offset }
+  return {
+    status,
+    ...dates,
+    bankNumber: bankNumber || null,
+    clientNumber: clientNumber || null,
+    limit,
+    offset,
+  }
 }
 
 /** Consulta coletiva de boletos da Workspace em PRODUÇÃO (leitura apenas). */
