@@ -99,10 +99,13 @@ const billSchema = z.object({
 type BillFormValues = z.infer<typeof billSchema>
 
 /** Versão exibida nas telas (v0.0.30 — consulta coletiva GET
- * /production/workspaces/bank-slips: parâmetros opcionais (dueDate*/paymentDate*/
- * bankNumber/clientNumber/_limit/_offset), query só com os informados e
- * diagnóstico 400 do Santander com TODAS as validações, sanitizado recursivamente). */
-const APP_VERSION = '0.0.30'
+ * /production/workspaces/bank-slips: parâmetros opcionais dueDate inicial/final,
+ * paymentDate inicial/final, bankNumber, clientNumber, _limit e _offset; query só
+ * com os informados; diagnóstico 400 do Santander com TODAS as validações,
+ * sanitizado recursivamente).
+ * v0.0.31 — finalização: hooks PB repassam validation_messages/validation_details,
+ * diagnóstico completo visível no painel em erros 400/502. */
+const APP_VERSION = '0.0.31'
 
 /** Valor monetário no formato brasileiro (ex.: 332.55 → "R$ 332,55"). */
 function formatBRL(value: string | number | null | undefined): string {
@@ -1185,6 +1188,45 @@ export default function SantanderView() {
                       trace_id: {completeResult.simple.gateway.trace_id}
                     </p>
                   )}
+
+                  {/* v0.0.30 — diagnóstico completo da validação do Santander (400/502):
+                      TODAS as mensagens (não só a primeira) e estrutura aninhada
+                      sanitizada, para identificar o parâmetro rejeitado. */}
+                  {!completeResult.simple?.success &&
+                    (completeResult.simple?.gateway?.validation_messages?.length ||
+                      completeResult.simple?.gateway?.validation_details) && (
+                      <details className="rounded-lg bg-red-950/20 border border-red-800/40 p-3">
+                        <summary className="cursor-pointer text-xs text-red-300 font-medium select-none">
+                          Diagnóstico da validação do Santander (sanitizado — sem credenciais)
+                        </summary>
+                        {completeResult.simple?.gateway?.http_status != null && (
+                          <p className="mt-2 text-[11px] font-mono text-red-300">
+                            HTTP original: {completeResult.simple.gateway.http_status}
+                          </p>
+                        )}
+                        {completeResult.simple?.gateway?.trace_id && (
+                          <p className="text-[11px] font-mono text-red-300">
+                            trace_id: {completeResult.simple.gateway.trace_id}
+                          </p>
+                        )}
+                        {completeResult.simple?.gateway?.validation_messages?.length ? (
+                          <ul className="mt-2 list-disc pl-5 space-y-0.5 text-[11px] font-mono text-amber-200">
+                            {completeResult.simple.gateway.validation_messages.map((m, i) => (
+                              <li key={i}>{m}</li>
+                            ))}
+                          </ul>
+                        ) : null}
+                        {completeResult.simple?.gateway?.validation_details != null && (
+                          <pre className="mt-2 text-xs font-mono text-zinc-300 whitespace-pre-wrap break-all max-h-64 overflow-auto">
+                            {JSON.stringify(
+                              completeResult.simple.gateway.validation_details,
+                              null,
+                              2,
+                            )}
+                          </pre>
+                        )}
+                      </details>
+                    )}
 
                   {/* Diagnóstico da detalhada (JSON original sanitizado) */}
                   {completeResult.detail && (

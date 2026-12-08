@@ -149,6 +149,10 @@ export interface BillConsultResponse {
     http_status: number
     elapsed_ms: number | null
     trace_id?: string | null
+    /** v0.0.30 — todas as mensagens de validação do Santander (sanitizadas). */
+    validation_messages?: string[]
+    /** v0.0.30 — estrutura completa de validação, sanitizada pelo Worker. */
+    validation_details?: unknown
   }
   duration_ms: number
 }
@@ -196,6 +200,10 @@ export interface BillDetailResponse {
     http_status: number
     elapsed_ms: number | null
     trace_id?: string | null
+    /** v0.0.30 — todas as mensagens de validação do Santander (sanitizadas). */
+    validation_messages?: string[]
+    /** v0.0.30 — estrutura completa de validação, sanitizada pelo Worker. */
+    validation_details?: unknown
   }
 }
 

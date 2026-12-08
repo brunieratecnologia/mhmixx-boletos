@@ -339,6 +339,14 @@ routerAdd('POST', '/backend/v1/santander/consult-bill', (e) => {
         upstream_message: sanitizeText(gwBody && gwBody.upstream_message),
         trace_id: sanitizeText(gwBody && gwBody.trace_id),
         elapsed_ms: sanitizeNumber(gwBody && gwBody.elapsed_ms),
+        // v0.0.30 — validação completa da consulta coletiva (já sanitizada pelo
+        // Worker): repassada ao painel quando o Santander recusa com HTTP 400.
+        ...(gwBody && gwBody.validation_messages
+          ? { validation_messages: gwBody.validation_messages }
+          : {}),
+        ...(gwBody && gwBody.validation_details
+          ? { validation_details: gwBody.validation_details }
+          : {}),
       },
       duration_ms: duration,
     })
@@ -856,6 +864,14 @@ routerAdd('POST', '/backend/v1/santander/bill-detail', (e) => {
         upstream_message: sanitizeText(gwBody && gwBody.upstream_message),
         trace_id: sanitizeText(gwBody && gwBody.trace_id),
         elapsed_ms: sanitizeNumber(gwBody && gwBody.elapsed_ms),
+        // v0.0.30 — validação completa da consulta coletiva (já sanitizada pelo
+        // Worker): repassada ao painel quando o Santander recusa com HTTP 400.
+        ...(gwBody && gwBody.validation_messages
+          ? { validation_messages: gwBody.validation_messages }
+          : {}),
+        ...(gwBody && gwBody.validation_details
+          ? { validation_details: gwBody.validation_details }
+          : {}),
       },
       duration_ms: duration,
     })
